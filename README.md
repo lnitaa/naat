@@ -98,11 +98,58 @@ Details:
   `sudo naat configure` gives root its own. Files are still installed for the
   user the command runs as: `sudo naat configure aws` writes root's `~/.aws`.
 
+## Remote servers (`--host`)
+
+Every command also runs on another Linux machine over SSH. You only install
+and configure naat on your own machine (Linux or WSL):
+
+    naat host add web1 ubuntu@10.0.0.5 --key ~/.ssh/web1.pem
+    naat host test web1
+
+    naat --host web1 configure            # new-server setup: AWS keys, git login, code folders
+    naat --host web1 list
+    naat --host web1 execute s3_restore
+    naat --host web1 download s3_restore  # the editor opens on the server, through SSH
+    naat --host web1 run s3_restore
+    naat --host web1 --sudo configure github
+
+| | |
+|---|---|
+| `naat host add NAME USER@ADDRESS [--key FILE] [--port N]` | Register a server. Only the *path* of the key is stored (`~/.naat/hosts`); the key stays in your `~/.ssh` |
+| `naat host list` / `host remove NAME` / `host test NAME` | Manage and check the list |
+| `--host NAME` | Run the command on that server instead of here |
+| `--sudo` | Run it as root there (what `sudo naat ...` is locally) |
+| `--host USER@ADDRESS --key FILE [--port N]` | Use a server without registering it |
+
+How it works:
+
+- **Nothing to install by hand.** On first use (and whenever your local version
+  changes) naat copies itself to the server, into `/usr/local`, using `sudo`
+  there. Both CPU types (amd64, arm64) are supported.
+- **The phrase is not stored on the server.** It travels with each command in
+  a one-use file kept in memory (`/dev/shm`) that the remote naat deletes as it
+  starts. `naat --host web1 configure` therefore sets the server up without
+  saving the phrase there. If you log into the server and run `naat configure`
+  yourself, it behaves as always and saves it for that server.
+- **What does stay on the server** is what the commands are meant to put
+  there: the AWS keys, the git login, downloaded tools, and the encrypted
+  token (the same file that is public in this repository).
+- Your local settings (`ref`, `owner`, ...) apply to the remote command too.
+- Questions ("Replace it? [y/N]") and the editor work through SSH when you are
+  at a terminal. Without one (UI, cron) nothing is asked, as when run locally.
+- The exit code is the one of the remote command; `255` means SSH failed.
+- A long script (a restore) stops if the SSH connection drops. For those,
+  start it inside `tmux`/`screen` on the server, or keep the session open.
+- `--sudo` needs the SSH user to be allowed to use sudo. With a password-less
+  sudo (the default `ubuntu` user on EC2) it works unattended.
+- `update-banyan-token` and `host` only run on your own machine.
+
 ## Automation / future UI
 
 Everything works without a terminal:
 
     NAAT_PHRASE='...' naat execute s3_restore 2026/02/14-14-30
+    naat --host web1 execute s3_restore 2026/02/14-14-30
     echo "$PHRASE" | naat configure
     naat download s3_restore --no-edit
 

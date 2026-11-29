@@ -18,12 +18,19 @@
 #   naat execute  NAME [ARGS]       temporary download, run, remove
 #   naat run      NAME [ARGS]       run a tool that was already downloaded
 #
+# Any of the commands above also runs on a remote Linux machine over SSH:
+#   naat host add web1 ubuntu@10.0.0.5 --key ~/.ssh/web1.pem
+#   naat --host web1 execute s3_restore
+#   naat --host web1 --sudo configure github
+# naat installs itself on the remote when missing; the secret phrase travels
+# with each command and is never stored there.
+#
 # Exit codes: 0 ok, 1 error, 2 wrong usage. `run` and `execute` return the
 # exit code of the script they launched.
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.6.0"
+NAAT_VERSION="0.7.0"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -57,7 +64,15 @@ if [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "${SUDO_USER:-}" != "root" ]];
     SELF="sudo naat"
     SUDO_FROM="$SUDO_USER"
 fi
+SELF_SUDO="sudo naat"   # what to type to run naat as root
 CONFIG_SOURCE=""    # file the configuration was actually read from
+
+# Remote mode (control machine side): naat --host NAME ...
+HOSTS_FILE="$NAAT_HOME/hosts"       # name|user@host|port|key
+R_HOST=""; R_KEY=""; R_PORT=""; R_SUDO=0
+REMOTE_PREFIX="${NAAT_REMOTE_PREFIX:-/usr/local}"   # where naat lives on remotes
+# Remote mode (remote side): this process was started by a control machine.
+REMOTE_SESSION=0
 
 TOKEN=""
 FILE_PHRASE=""
@@ -453,7 +468,26 @@ cmd_configure() {
     esac
 }
 
+# `naat --host X configure`: same new-server setup, but the phrase that came
+# with the command is only used, never written on this machine.
+configure_remote_session() {
+    local rc=0
+    make_work
+    fetch_token_file "$WORK/token.age" || rc=$?
+    (( rc != 1 )) || die "no encrypted token published yet in ${CFG[owner]}/${CFG[naat_repo]} ($TOKEN_REPO_PATH)."
+    (( rc == 0 )) || die "this machine could not download the encrypted token from ${CFG[owner]}/${CFG[naat_repo]} (network?)."
+    age_decrypt "${CFG[phrase]}" "$WORK/token.age" >/dev/null \
+        || die "the phrase of the control machine does not decrypt the banyan token published in ${CFG[owner]}/${CFG[naat_repo]}."
+    install_token_file "$WORK/token.age"
+    info "Phrase verified. It was sent for this command only and is NOT stored on this machine."
+    if verify_access; then
+        ( configure_aws auto 0; configure_github auto 0 ) \
+            || warn "AWS / GitHub setup did not complete. Retry with: $SELF configure aws ; $SELF configure github"
+    fi
+}
+
 configure_phrase() {
+    if (( REMOTE_SESSION )); then configure_remote_session; return; fi
     local phrase rc=0
     if [[ -n "${NAAT_PHRASE:-}" ]]; then
         phrase="$NAAT_PHRASE"
@@ -686,7 +720,7 @@ clone_missing_repo() {
         return 0
     fi
     if [[ ! -w "$parent" ]]; then
-        warn "$dir does not exist and $(id -un) cannot create it in $parent. Run: sudo naat configure github"
+        warn "$dir does not exist and $(id -un) cannot create it in $parent. Run: $SELF_SUDO configure github"
         return 1
     fi
     [[ -n "$branch" ]] && flag=(--branch "$branch")
@@ -721,7 +755,7 @@ setup_one_repo() {
 
     if [[ ! -e "$dir/.git" ]]; then
         if [[ ! -w "$dir" ]]; then
-            warn "$dir is not a git repository and $(id -un) cannot write in it (owner: $owner). Run: sudo naat configure github"
+            warn "$dir is not a git repository and $(id -un) cannot write in it (owner: $owner). Run: $SELF_SUDO configure github"
             return 1
         fi
         [[ -z "$(ls -A "$dir")" ]] && empty=1
@@ -866,7 +900,8 @@ configure_list() {
     for k in "${CONFIG_KEYS[@]}"; do
         v="${CFG[$k]}"
         case "$k" in
-            phrase)      if [[ -n "$v" ]]; then v="******** (set, ${#v} characters)"; else v="(not set - run: $SELF configure)"; fi ;;
+            phrase)      if (( REMOTE_SESSION )) && [[ -z "$FILE_PHRASE" ]]; then v="******** (sent by the control machine for this command; not stored here)"
+                         elif [[ -n "$v" ]]; then v="******** (set, ${#v} characters)"; else v="(not set - run: $SELF configure)"; fi ;;
             scripts_dir) [[ -n "$v" ]] || v="$(scripts_dir)  (default)" ;;
             editor)      [[ -n "$v" ]] || v="$(pick_editor || echo none)  (auto)" ;;
         esac
@@ -1134,6 +1169,321 @@ cmd_run() {
     exec "$script" "$@"
 }
 
+# ============================================================================
+# remote mode: naat --host NAME <any command>
+# The control machine opens SSH, makes sure the same naat version is installed
+# on the remote, and runs the very same command there. Configuration and the
+# secret phrase travel in a one-use session file (kept in memory-backed
+# /dev/shm when possible) that the remote naat deletes as soon as it starts.
+# ============================================================================
+ARGS=()
+# Pulls --host/--key/--port/--sudo out of the command line; the rest -> ARGS.
+# Arguments that belong to a script (after NAME in run/execute, or after --)
+# and the arguments of `naat host ...` are left untouched.
+extract_remote_opts() {
+    ARGS=()
+    local cmd="" stop=0 pos=0
+    while (( $# )); do
+        if (( stop )); then ARGS+=("$1"); shift; continue; fi
+        case "$1" in
+            --host)   (( $# >= 2 )) || usage_error "--host needs a name (see: naat host list) or user@address."; R_HOST="$2"; shift 2 ;;
+            --host=*) R_HOST="${1#--host=}"; shift ;;
+            --key)    (( $# >= 2 )) || usage_error "--key needs a file."; R_KEY="$2"; shift 2 ;;
+            --key=*)  R_KEY="${1#--key=}"; shift ;;
+            --port)   (( $# >= 2 )) || usage_error "--port needs a number."; R_PORT="$2"; shift 2 ;;
+            --port=*) R_PORT="${1#--port=}"; shift ;;
+            --sudo)   R_SUDO=1; shift ;;
+            --ref)    ARGS+=("$1"); shift; if (( $# )); then ARGS+=("$1"); shift; fi ;;
+            --)       ARGS+=("$1"); stop=1; shift ;;
+            -*)       ARGS+=("$1"); shift ;;
+            *)
+                ARGS+=("$1"); pos=$(( pos + 1 ))
+                if (( pos == 1 )); then
+                    cmd="$1"
+                    [[ "$cmd" == "host" || "$cmd" == "hosts" ]] && stop=1
+                elif (( pos == 2 )) && [[ "$cmd" == run || "$cmd" == execute || "$cmd" == exec ]]; then
+                    stop=1
+                fi
+                shift ;;
+        esac
+    done
+    if [[ -z "$R_HOST" ]] && { [[ -n "$R_KEY$R_PORT" ]] || (( R_SUDO )); }; then
+        usage_error "--key, --port and --sudo only make sense together with --host."
+    fi
+    return 0
+}
+
+expand_path() {   # ~/x -> $HOME/x, relative -> absolute
+    local f="$1"
+    if [[ "$f" == "~" ]]; then f="$HOME"
+    elif [[ "$f" == \~/* ]]; then f="$HOME/${f:2}"
+    elif [[ "$f" != /* ]]; then f="$PWD/$f"
+    fi
+    printf '%s' "$f"
+}
+
+# host_lookup NAME -> sets H_NAME H_TARGET H_PORT H_KEY, returns 1 when unknown
+H_NAME=""; H_TARGET=""; H_PORT=""; H_KEY=""
+host_lookup() {
+    local n t p k
+    [[ -f "$HOSTS_FILE" ]] || return 1
+    while IFS='|' read -r n t p k || [[ -n "$n" ]]; do
+        [[ -z "$n" || "$n" == \#* ]] && continue
+        if [[ "$n" == "$1" ]]; then
+            H_NAME="$n"; H_TARGET="$t"; H_PORT="$p"; H_KEY="${k%$'\r'}"
+            return 0
+        fi
+    done < "$HOSTS_FILE"
+    return 1
+}
+
+cmd_host() {
+    local sub="${1:-list}"
+    (( $# )) && shift
+    case "$sub" in
+        add)
+            local name="" target="" key="" port=""
+            while (( $# )); do
+                case "$1" in
+                    --key)    (( $# >= 2 )) || usage_error "--key needs a file."; key="$2"; shift 2 ;;
+                    --key=*)  key="${1#--key=}"; shift ;;
+                    --port)   (( $# >= 2 )) || usage_error "--port needs a number."; port="$2"; shift 2 ;;
+                    --port=*) port="${1#--port=}"; shift ;;
+                    -*)       usage_error "unknown option: $1" ;;
+                    *)  if [[ -z "$name" ]]; then name="$1"
+                        elif [[ -z "$target" ]]; then target="$1"
+                        else usage_error "too many arguments."; fi
+                        shift ;;
+                esac
+            done
+            [[ -n "$name" && -n "$target" ]] || usage_error "usage: naat host add NAME USER@ADDRESS [--key FILE] [--port N]"
+            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage_error "host names use letters, digits, '.', '_' and '-' only."
+            [[ "$target" == *@* ]] || usage_error "give the login user too, e.g. ubuntu@$target"
+            [[ "$target$key$port" != *'|'* ]] || usage_error "'|' is not allowed here."
+            [[ -z "$port" || "$port" =~ ^[0-9]+$ ]] || usage_error "--port must be a number."
+            if [[ -n "$key" ]]; then
+                key="$(expand_path "$key")"
+                [[ -f "$key" ]] || die "key file not found: $key"
+                # ssh refuses keys readable by others (typical for a fresh .pem)
+                if [[ -n "$(find "$key" -perm /077 2>/dev/null)" ]]; then
+                    chmod 600 "$key" 2>/dev/null || true
+                    if [[ -n "$(find "$key" -perm /077 2>/dev/null)" ]]; then
+                        warn "ssh will refuse $key: it is readable by other users and that cannot be changed here"
+                        warn "(typical for a key on a Windows drive under WSL). Copy it to ~/.ssh/ and add the host again."
+                    else
+                        info "Note: permissions of $key tightened to 600 (ssh requires it)."
+                    fi
+                fi
+            fi
+            mkdir -p "$NAAT_HOME"; chmod 700 "$NAAT_HOME"
+            local tmp="$HOSTS_FILE.tmp.$$" replaced=0
+            if host_lookup "$name"; then replaced=1; fi
+            ( umask 077
+              { if [[ -f "$HOSTS_FILE" ]]; then awk -F'|' -v n="$name" '$1 != n' "$HOSTS_FILE"; fi
+                printf '%s|%s|%s|%s\n' "$name" "$target" "$port" "$key"; } > "$tmp" )
+            mv -f "$tmp" "$HOSTS_FILE"
+            if (( replaced )); then info "Host '$name' updated: $target"; else info "Host '$name' added: $target"; fi
+            info "Check it with:  naat host test $name"
+            ;;
+        list|ls)
+            local n t p k any=0
+            if [[ -f "$HOSTS_FILE" ]]; then
+                while IFS='|' read -r n t p k || [[ -n "$n" ]]; do
+                    [[ -z "$n" || "$n" == \#* ]] && continue
+                    printf '%-16s %-32s %s%s\n' "$n" "$t" "${p:+port $p  }" "${k:+key $k}"; any=1
+                done < "$HOSTS_FILE"
+            fi
+            (( any )) || info "No hosts yet. Add one: naat host add NAME USER@ADDRESS --key ~/.ssh/file.pem"
+            ;;
+        remove|rm)
+            (( $# == 1 )) || usage_error "usage: naat host remove NAME"
+            host_lookup "$1" || die "no host named '$1'."
+            ( umask 077; awk -F'|' -v n="$1" '$1 != n' "$HOSTS_FILE" > "$HOSTS_FILE.tmp.$$" )
+            mv -f "$HOSTS_FILE.tmp.$$" "$HOSTS_FILE"
+            info "Host '$1' removed."
+            ;;
+        test)
+            (( $# == 1 )) || usage_error "usage: naat host test NAME"
+            R_HOST="$1"
+            require_phrase
+            remote_connect
+            info "Connection OK: $H_TARGET ($RM_ARCH)"
+            if [[ -n "$RM_VERSION" ]]; then info "naat on the remote: $RM_VERSION"
+            else info "naat on the remote: not installed yet (it is installed automatically on first use)"; fi
+            case "$RM_SUDO" in
+                root) info "sudo: not needed, the login user is root" ;;
+                yes)  info "sudo: available without password (--sudo works unattended)" ;;
+                *)    info "sudo: asks for a password (--sudo works, but you will be prompted)" ;;
+            esac
+            remote_close
+            ;;
+        *) usage_error "unknown 'host' sub-command: $sub (add, list, remove, test)" ;;
+    esac
+}
+
+SSH=()
+CM_DIR=""
+RM_ARCH=""; RM_VERSION=""; RM_SESSION=""; RM_SUDO=""; RM_LABEL=""
+# Resolves $R_HOST, opens the SSH connection, uploads the session file and
+# learns what the remote looks like.
+remote_connect() {
+    need_cmd "${NAAT_SSH:-ssh}"
+    if host_lookup "$R_HOST"; then
+        :
+    elif [[ "$R_HOST" == *@* ]]; then
+        H_NAME="$R_HOST"; H_TARGET="$R_HOST"; H_PORT=""; H_KEY=""
+    else
+        die "unknown host '$R_HOST'. Register it:  naat host add $R_HOST USER@ADDRESS --key ~/.ssh/file.pem
+       (or use it directly:  naat --host USER@ADDRESS --key FILE ...)"
+    fi
+    [[ -z "$R_PORT" ]] || H_PORT="$R_PORT"
+    [[ -z "$R_KEY"  ]] || H_KEY="$(expand_path "$R_KEY")"
+    [[ -z "$H_KEY" || -f "$H_KEY" ]] || die "key file not found: $H_KEY"
+    RM_LABEL="$H_NAME"
+    [[ "$H_NAME" == "$H_TARGET" ]] || RM_LABEL="$H_NAME ($H_TARGET)"
+
+    make_work
+    # One SSH connection shared by the few steps of a command. The socket lives
+    # in a short private /tmp folder (unix socket paths have a length limit).
+    CM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/naat-XXXXXX")" || die "could not create a temporary folder."
+    SSH=("${NAAT_SSH:-ssh}"
+         -o ControlMaster=auto -o "ControlPath=$CM_DIR/s" -o ControlPersist=60
+         -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6
+         -o LogLevel=ERROR)
+    [[ -z "$H_PORT" ]] || SSH+=(-p "$H_PORT")
+    [[ -z "$H_KEY"  ]] || SSH+=(-i "$H_KEY" -o IdentitiesOnly=yes)
+    # nobody at the keyboard (UI, cron): never hang on a password question
+    [[ -t 0 ]] || SSH+=(-o BatchMode=yes)
+
+    local self_hint="naat --host $H_NAME" out k rc=0 probe
+    (( R_SUDO )) && self_hint+=" --sudo"
+    # shellcheck disable=SC2016  # this script is expanded by the remote shell
+    probe='umask 077; d=/dev/shm; { [ -d "$d" ] && [ -w "$d" ]; } || d=/tmp
+f=$(mktemp "$d/naat-session.XXXXXXXX") || exit 97; cat > "$f"
+echo "arch=$(uname -m)"
+echo "version=$("$1/bin/naat" version 2>/dev/null)"
+if [ "$(id -u)" = 0 ]; then echo sudo=root; elif sudo -n true 2>/dev/null; then echo sudo=yes; else echo sudo=password; fi
+echo "session=$f"'
+    out="$(
+        {
+            printf 'phrase=%s\n' "${CFG[phrase]}"
+            for k in owner naat_repo naat_branch tools_repo ref; do printf '%s=%s\n' "$k" "${CFG[$k]}"; done
+            printf 'self=%s\n' "$self_hint"
+            printf 'self_sudo=%s\n' "naat --host $H_NAME --sudo"
+        } | "${SSH[@]}" -T "$H_TARGET" "bash -c $(printf '%q' "$probe") naat-probe $(printf '%q' "$REMOTE_PREFIX")"
+    )" || rc=$?
+    if (( rc != 0 )); then
+        die "could not connect to $RM_LABEL (ssh exit code $rc). Check the address, the key and that the server is up.
+       Registered hosts: naat host list"
+    fi
+    RM_ARCH="$(sed -n 's/^arch=//p' <<< "$out" | head -n 1)"
+    RM_VERSION="$(sed -n 's/^version=//p' <<< "$out" | head -n 1)"
+    RM_SUDO="$(sed -n 's/^sudo=//p' <<< "$out" | head -n 1)"
+    RM_SESSION="$(sed -n 's/^session=//p' <<< "$out" | head -n 1)"
+    [[ -n "$RM_SESSION" && -n "$RM_ARCH" ]] || die "unexpected answer from $RM_LABEL; is it a Linux machine with bash?"
+}
+
+remote_close() {
+    [[ ${#SSH[@]} -gt 0 ]] || return 0
+    if [[ -n "$RM_SESSION" ]]; then
+        "${SSH[@]}" -T "$H_TARGET" "rm -f $(printf '%q' "$RM_SESSION")" >/dev/null 2>&1 || true
+        RM_SESSION=""
+    fi
+    "${SSH[@]}" -O exit "$H_TARGET" >/dev/null 2>&1 || true
+    SSH=()
+    if [[ -n "$CM_DIR" && -d "$CM_DIR" ]]; then rm -rf "$CM_DIR"; fi
+    CM_DIR=""
+}
+
+# Installs this very naat (same version) on the remote, with the age binaries
+# for the remote CPU. Uses sudo there only when $REMOTE_PREFIX is not writable.
+remote_install() {
+    local arch self dir local_arch agedir="" d stage tflag="-T" rdir rc=0 script
+    case "$RM_ARCH" in
+        x86_64|amd64)  arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) die "$RM_LABEL has an unsupported CPU ($RM_ARCH); naat ships amd64 and arm64." ;;
+    esac
+    self="$(readlink -f "${BASH_SOURCE[0]}")"; dir="$(dirname "$self")"
+    case "$(uname -m)" in x86_64|amd64) local_arch="amd64" ;; aarch64|arm64) local_arch="arm64" ;; *) local_arch="?" ;; esac
+    if [[ "$arch" == "$local_arch" ]]; then find_age; agedir="$AGE_DIR"; fi
+    for d in "$dir/../lib/naat/linux-$arch" "$dir/../vendor/age/linux-$arch"; do
+        if [[ -z "$agedir" && -x "$d/age" && -x "$d/age-plugin-batchpass" ]]; then agedir="$d"; fi
+    done
+    [[ -n "$agedir" ]] || die "the $arch encryption binaries are not on this machine, so naat cannot be installed on $RM_LABEL.
+       Reinstall naat here (install-banyan.sh installs both architectures)."
+
+    if [[ -n "$RM_VERSION" ]]; then info "naat: updating naat on $H_NAME ($RM_VERSION -> naat $NAAT_VERSION) ..."
+    else info "naat: installing naat $NAAT_VERSION on $H_NAME ..."; fi
+
+    stage="$WORK/push"; mkdir -p "$stage"
+    cp "$self" "$stage/naat"
+    cp "$agedir/age" "$agedir/age-plugin-batchpass" "$stage/"
+    # shellcheck disable=SC2016  # expanded by the remote shell
+    rdir="$(tar -C "$stage" -cf - . | "${SSH[@]}" -T "$H_TARGET" 'd=$(mktemp -d) && tar -xf - -C "$d" && echo "$d"')" \
+        || die "could not copy naat to $RM_LABEL."
+    [[ -n "$rdir" ]] || die "could not copy naat to $RM_LABEL."
+
+    [[ -t 0 && -t 1 ]] && tflag="-t"     # lets sudo ask for a password if it must
+    # shellcheck disable=SC2016  # expanded by the remote shell
+    script='p=$1; d=$2; S=""
+if ! mkdir -p "$p/bin" "$p/lib/naat" 2>/dev/null || [ ! -w "$p/bin" ] || [ ! -w "$p/lib/naat" ]; then S=sudo; fi
+$S install -d -m 755 "$p/bin" "$p/lib/naat" \
+ && $S install -m 755 "$d/age" "$d/age-plugin-batchpass" "$p/lib/naat/" \
+ && $S install -m 755 "$d/naat" "$p/bin/naat"
+rc=$?; rm -rf "$d"; exit $rc'
+    "${SSH[@]}" "$tflag" "$H_TARGET" "bash -c $(printf '%q' "$script") naat-install $(printf '%q' "$REMOTE_PREFIX") $(printf '%q' "$rdir")" || rc=$?
+    (( rc == 0 )) || die "installing naat on $RM_LABEL failed (exit $rc). The login user needs sudo to write in $REMOTE_PREFIX."
+}
+
+# remote_dispatch ARGS...  -> runs `naat ARGS` on the remote; never returns.
+remote_dispatch() {
+    local cmd="${1:-}" tflag="-T" rc=0 remote_cmd sudo_pfx=""
+    case "$cmd" in
+        ""|help|--help|-h) usage; exit 0 ;;
+        host|hosts) usage_error "'naat host ...' manages the host list of this machine; do not combine it with --host." ;;
+        update-banyan-token|update-token)
+            die "'update-banyan-token' is done on the control machine (without --host): the token is published through the naat repository, not per server." ;;
+    esac
+    require_phrase
+    remote_connect
+    trap 'remote_close; cleanup' EXIT
+    info "naat: running on $RM_LABEL$( (( R_SUDO )) && echo ' as root (sudo)')"
+    if [[ "$RM_VERSION" != "naat $NAAT_VERSION" ]]; then remote_install; fi
+
+    if (( R_SUDO )) && [[ "$RM_SUDO" != "root" ]]; then sudo_pfx="sudo "; fi
+    if (( R_SUDO )) && [[ "$RM_SUDO" == "password" && ! -t 0 ]]; then
+        die "--sudo: $H_TARGET asks for a sudo password and nobody is at the keyboard."
+    fi
+    [[ -t 0 && -t 1 ]] && tflag="-t"
+    remote_cmd="$sudo_pfx$(printf '%q ' "$REMOTE_PREFIX/bin/naat" --remote-session "$RM_SESSION" "$@")"
+    remote_cmd+="; rc=\$?; rm -f $(printf '%q' "$RM_SESSION"); exit \$rc"
+    "${SSH[@]}" "$tflag" "$H_TARGET" "bash -c $(printf '%q' "$remote_cmd")" || rc=$?
+    # 255 = ssh itself failed: the remote may not have removed the session file,
+    # so leave it to remote_close (EXIT trap) to try once more.
+    (( rc == 255 )) || RM_SESSION=""
+    if (( rc == 255 )); then warn "the SSH connection to $RM_LABEL was lost or could not be opened."; fi
+    exit "$rc"
+}
+
+# Remote side: read (and immediately delete) the session file sent by the
+# control machine. Its values win over whatever this machine has configured.
+load_session() {
+    local f="$1" line key val
+    [[ -f "$f" && -r "$f" ]] || die "remote session expired or already used. Run the command again from the control machine."
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"; val="${line#*=}"
+        case "$key" in
+            phrase|owner|naat_repo|naat_branch|tools_repo|ref) CFG[$key]="$val" ;;
+            self)      SELF="$val" ;;
+            self_sudo) SELF_SUDO="$val" ;;
+        esac
+    done < "$f"
+    rm -f "$f"
+    REMOTE_SESSION=1
+}
+
 usage() {
     cat <<EOF
 naat $NAAT_VERSION - toolbox CLI for the tools stored in ${CFG[owner]}/${CFG[tools_repo]}
@@ -1169,6 +1519,18 @@ Tools
                                 Temporary download, run, then remove
   run NAME [ARGS...]            Run a tool that was already downloaded
 
+Remote machines (run any command above on another Linux server over SSH)
+  host add NAME USER@ADDRESS [--key FILE] [--port N]
+                                Register a server (the key stays in your ~/.ssh)
+  host list | host remove NAME | host test NAME
+  --host NAME                   Run the command on that server, e.g.
+                                  naat --host web1 execute s3_restore
+                                  naat --host web1 --sudo configure github
+                                naat is installed there automatically; the phrase is
+                                sent with each command and never stored on the server
+  --sudo                        With --host: run it as root on the server
+  --key FILE, --port N          With --host USER@ADDRESS: use a server not registered
+
 Other
   version                       Print the version
   help                          This help
@@ -1183,13 +1545,33 @@ EOF
 }
 
 main() {
+    local session=""
+    if [[ "${1:-}" == "--remote-session" ]]; then
+        (( $# >= 2 )) || usage_error "--remote-session is internal."
+        session="$2"; shift 2
+    fi
     load_config
+    if [[ -n "$session" ]]; then load_session "$session"; fi
+
+    extract_remote_opts "$@"
+    set -- "${ARGS[@]}"
+    if [[ -n "$R_HOST" ]]; then
+        (( ! REMOTE_SESSION )) || die "--host cannot be used from inside a remote session."
+        remote_dispatch "$@"
+    fi
+
     local cmd="${1:-help}"
     (( $# )) && shift
+    if (( REMOTE_SESSION )); then
+        case "$cmd" in
+            host|hosts|update-banyan-token|update-token) die "'$cmd' is only available on the control machine." ;;
+        esac
+    fi
     case "$cmd" in
         configure)                         cmd_configure "$@" ;;
         update-banyan-token|update-token)  cmd_update_token "$@" ;;
         sync-token)                        cmd_sync_token "$@" ;;
+        host|hosts)                        cmd_host "$@" ;;
         list|ls)                           cmd_list "$@" ;;
         download)                          cmd_download "$@" ;;
         execute|exec)                      cmd_execute "$@" ;;

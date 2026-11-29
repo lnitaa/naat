@@ -12,6 +12,9 @@
 #   /usr/local/bin/naat                       the CLI
 #   /usr/local/lib/naat/age                   bundled encryption tool
 #   /usr/local/lib/naat/age-plugin-batchpass  (non-interactive passphrase mode)
+#   /usr/local/lib/naat/linux-<other cpu>/    same two binaries for the other CPU
+#                                             type, so `naat --host` can install
+#                                             naat on remote servers of either kind
 #
 # Options:      --uninstall     remove naat (user configuration in ~/.naat is kept)
 # Environment:  NAAT_OWNER, NAAT_REPO, NAAT_BRANCH   where to download from
@@ -36,6 +39,8 @@ main() {
     if [[ "${1:-}" == "--uninstall" ]]; then
         [[ -w "$prefix" || "$(id -u)" == "0" ]] || fail "run with sudo."
         rm -f "$bin_dir/naat" "$lib_dir/age" "$lib_dir/age-plugin-batchpass" "$lib_dir/LICENSE.age" "$lib_dir/VERSION.age"
+        rm -f "$lib_dir"/linux-*/age "$lib_dir"/linux-*/age-plugin-batchpass
+        rmdir "$lib_dir"/linux-* 2>/dev/null || true
         rmdir "$lib_dir" 2>/dev/null || true
         say "naat removed. Per-user configuration (~/.naat) was left untouched."
         exit 0
@@ -82,6 +87,11 @@ main() {
     fetch "bin/naat"                                  "$tmp/naat"
     fetch "vendor/age/linux-$arch/age"                  "$tmp/age"
     fetch "vendor/age/linux-$arch/age-plugin-batchpass" "$tmp/age-plugin-batchpass"
+    local other="arm64"
+    [[ "$arch" == "arm64" ]] && other="amd64"
+    mkdir "$tmp/other"
+    fetch "vendor/age/linux-$other/age"                  "$tmp/other/age"
+    fetch "vendor/age/linux-$other/age-plugin-batchpass" "$tmp/other/age-plugin-batchpass"
     fetch "vendor/age/SHA256SUMS"                       "$tmp/SHA256SUMS"
     fetch "vendor/age/LICENSE"                          "$tmp/LICENSE.age"
     fetch "vendor/age/VERSION"                          "$tmp/VERSION.age"
@@ -93,12 +103,19 @@ main() {
         got="$(sha256sum "$tmp/$f" | awk '{ print $1 }')"
         [[ -n "$want" && "$want" == "$got" ]] || fail "checksum mismatch for $f (download corrupted?)."
     done
+    for f in age age-plugin-batchpass; do
+        want="$(awk -v p="linux-$other/$f" '$2 == p { print $1 }' "$tmp/SHA256SUMS")"
+        got="$(sha256sum "$tmp/other/$f" | awk '{ print $1 }')"
+        [[ -n "$want" && "$want" == "$got" ]] || fail "checksum mismatch for linux-$other/$f (download corrupted?)."
+    done
     head -n 1 "$tmp/naat" | grep -q '^#!' || fail "the downloaded naat script looks wrong."
     sed -i 's/\r$//' "$tmp/naat"
 
     install -d -m 755 "$bin_dir" "$lib_dir"
     install -m 755 "$tmp/age" "$tmp/age-plugin-batchpass" "$lib_dir/"
     install -m 644 "$tmp/LICENSE.age" "$tmp/VERSION.age" "$lib_dir/"
+    install -d -m 755 "$lib_dir/linux-$other"
+    install -m 755 "$tmp/other/age" "$tmp/other/age-plugin-batchpass" "$lib_dir/linux-$other/"
     install -m 755 "$tmp/naat" "$bin_dir/naat"
 
     "$lib_dir/age" --version >/dev/null 2>&1 || fail "the bundled age binary does not run on this system."
@@ -114,6 +131,10 @@ main() {
     say "  naat configure          # enter the secret phrase"
     say "  naat list               # tools available in banyan"
     say "  naat download <tool>    # or: naat execute <tool>"
+    say ""
+    say "Remote servers (nothing to install there by hand):"
+    say "  naat host add web1 ubuntu@ADDRESS --key ~/.ssh/key.pem"
+    say "  naat --host web1 list"
 }
 
 # The whole script is wrapped in main() so that a truncated `curl | bash`
