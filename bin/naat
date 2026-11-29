@@ -20,25 +20,41 @@
 #
 # Any of the commands above also runs on a remote Linux machine over SSH:
 #   naat host add web1 ubuntu@10.0.0.5 --key ~/.ssh/web1.pem
+#   naat --host web1 configure            (enrolls the server in the active group)
 #   naat --host web1 execute s3_restore
-#   naat --host web1 --sudo configure github
-# naat installs itself on the remote when missing; the secret phrase travels
-# with each command and is never stored there.
+# naat installs itself on the server when missing; the master phrase never
+# leaves this machine.
+#
+# Credentials are organized per group (naat env ...): each group has its
+# servers, SSH keys, AWS keys and git login, kept in ~/.naat/envs/GROUP and in
+# the S3 vault. Full design: banyan/docs/naat-environments-spec.md
 #
 # Exit codes: 0 ok, 1 error, 2 wrong usage. `run` and `execute` return the
 # exit code of the script they launched.
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.7.0"
+NAAT_VERSION="0.8.0"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
 TOKEN_FILE="$NAAT_HOME/banyan-token.age"
 TOKEN_REPO_PATH="credentials/banyan-token.age"
-AWS_REPO_DIR="credentials/.aws"          # banyan folder: config + credentials        -> ~/.aws/
-GITHUB_REPO_DIR="credentials/github"     # banyan folder: .gitconfig + .git-credentials -> ~/
-REPOS_CONF="repos.conf"                  # in that folder: folders to turn into git checkouts
+REPOS_CONF="repos.conf"                  # in a group's github/ folder: code folders to prepare
+VAULT_REPO_DIR="vault"                   # banyan folder: vault.conf + vault-key.age
+# Where naat <= 0.7 kept credentials in banyan; only read by `env new --import-current`.
+LEGACY_AWS_DIR="credentials/.aws"
+LEGACY_GITHUB_DIR="credentials/github"
+
+# Groups (environments). On central: one folder per group, mirrored in S3.
+ENVS_DIR="$NAAT_HOME/envs"
+CURRENT_ENV_FILE="$NAAT_HOME/current-env"
+SYNC_DIR="$NAAT_HOME/sync"               # what S3 held at the last push/pull, per group
+CACHE_DIR="$NAAT_HOME/cache"
+# On a server: the group bundle left by central (token + group credentials,
+# locked with the group phrase) and the record of what naat installed.
+BUNDLE_FILE="$NAAT_HOME/group.age"
+INSTALLED_FILE="$NAAT_HOME/installed"
 
 # Overridable for tests / GitHub Enterprise.
 API_URL="${NAAT_API_URL:-https://api.github.com}"
@@ -68,8 +84,15 @@ SELF_SUDO="sudo naat"   # what to type to run naat as root
 CONFIG_SOURCE=""    # file the configuration was actually read from
 
 # Remote mode (control machine side): naat --host NAME ...
-HOSTS_FILE="$NAAT_HOME/hosts"       # name|user@host|port|key
+HOSTS_FILE="$NAAT_HOME/hosts"       # host list of naat 0.7 (imported into a group)
 R_HOST=""; R_KEY=""; R_PORT=""; R_SUDO=0
+R_PAYLOAD=0                         # send the group's credential files with this command
+R_NOBUNDLE=0                        # do not send the group bundle (purge, host test)
+OPT_ENV=""                          # --env NAME
+GROUP=""                            # the group in use
+GROUP_DIR=""                        # folder holding that group's aws/ and github/ files
+GROUP_MODE=0                        # 1 = this is a server working from its group bundle
+BUNDLE_SRC=""
 REMOTE_PREFIX="${NAAT_REMOTE_PREFIX:-/usr/local}"   # where naat lives on remotes
 # Remote mode (remote side): this process was started by a control machine.
 REMOTE_SESSION=0
@@ -236,6 +259,163 @@ require_phrase() {
 }
 
 # ----------------------------------------------------------------------------
+# groups: where the credentials of this machine come from
+#   central          -> the folder of the active group  (~/.naat/envs/NAME)
+#   remote session   -> the files central sent with the command
+#   server by hand   -> the group bundle central left here, opened with the
+#                       group phrase
+# ----------------------------------------------------------------------------
+has_content() {   # true when FILE has a line that is neither blank nor a comment
+    [[ -f "$1" ]] && grep -qvE '^[[:space:]]*([#;].*)?$' "$1"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+conf_get() {   # conf_get KEY FILE -> value of "KEY = value"
+    [[ -f "$2" ]] || return 0
+    { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$2" | head -n 1 | sed 's/[[:space:]]*$//' | tr -d '\r'; } || true
+}
+
+is_central() {   # this machine holds groups
+    local d
+    for d in "$ENVS_DIR"/*/; do
+        if [[ -f "${d}env.conf" ]]; then return 0; fi
+    done
+    return 1
+}
+
+active_env() {   # prints the active group name, or nothing
+    local n="${OPT_ENV:-${NAAT_ENV:-}}"
+    if [[ -z "$n" && -f "$CURRENT_ENV_FILE" ]]; then
+        n="$(head -n 1 "$CURRENT_ENV_FILE" | tr -d '[:space:]')"
+    fi
+    printf '%s' "$n"
+}
+
+resolve_env() {   # sets GROUP to the active group of this central, or dies
+    local n
+    n="$(active_env)"
+    if [[ -z "$n" ]]; then
+        if is_central; then
+            die "no group selected. Choose one: naat env use NAME   (see: naat env list)"
+        fi
+        die "there is no group on this machine yet. Create one: naat env new NAME   (or get them from S3: naat env pull --all)"
+    fi
+    valid_name "$n" || die "invalid group name '$n'."
+    [[ -f "$ENVS_DIR/$n/env.conf" ]] || die "group '$n' does not exist on this machine. See: naat env list"
+    GROUP="$n"
+}
+
+find_bundle() {   # sets BUNDLE_SRC when this machine has a group bundle
+    [[ -n "$BUNDLE_SRC" ]] && return 0
+    if [[ -f "$BUNDLE_FILE" ]]; then BUNDLE_SRC="$BUNDLE_FILE"; return 0; fi
+    if [[ -n "$SUDO_FROM" ]]; then
+        local uhome
+        uhome="$(getent passwd "$SUDO_FROM" 2>/dev/null | cut -d: -f6)" || true
+        if [[ -n "$uhome" && -f "$uhome/.naat/group.age" ]]; then
+            BUNDLE_SRC="$uhome/.naat/group.age"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+local_group_name() {   # name of the group this server was enrolled in (not secret)
+    find_bundle || return 0
+    conf_get group "${BUNDLE_SRC%group.age}group.conf"
+}
+
+# open_bundle PHRASE -> TOKEN, GROUP, GROUP_DIR. Returns 1 when PHRASE does not open it.
+open_bundle() {
+    find_bundle || return 1
+    make_work
+    age_decrypt "$1" "$BUNDLE_SRC" > "$WORK/bundle.tgz" || { rm -f "$WORK/bundle.tgz"; return 1; }
+    rm -rf "$WORK/group"
+    mkdir -p "$WORK/group"
+    tar -xzf "$WORK/bundle.tgz" -C "$WORK/group" --no-same-owner 2>/dev/null || return 1
+    rm -f "$WORK/bundle.tgz"
+    [[ -f "$WORK/group/token" ]] || return 1
+    TOKEN="$(tr -d '[:space:]' < "$WORK/group/token")"
+    GROUP="$(head -n 1 "$WORK/group/group" 2>/dev/null | tr -d '[:space:]')" || true
+    GROUP_DIR="$WORK/group"
+    GROUP_MODE=1
+}
+
+# require_group_dir [auto] -> GROUP and GROUP_DIR set. With "auto", returns 1
+# quietly when this machine simply has no group.
+require_group_dir() {
+    [[ -n "$GROUP_DIR" ]] && return 0
+    if (( REMOTE_SESSION )); then
+        [[ "${1:-}" == "auto" ]] && return 1
+        die "central sent no group credentials with this command."
+    fi
+    if [[ -n "$(active_env)" ]] || is_central; then
+        resolve_env
+        GROUP_DIR="$ENVS_DIR/$GROUP"
+        return 0
+    fi
+    if find_bundle; then
+        require_phrase
+        open_bundle "${CFG[phrase]}" \
+            || die "the saved phrase does not open this server's group bundle. Run: $SELF configure"
+        return 0
+    fi
+    [[ "${1:-}" == "auto" ]] && return 1
+    die "this machine does not belong to a group yet.
+       From central:                      naat --host NAME configure
+       Or here, with the master phrase:   naat enroll GROUP"
+}
+
+# build_bundle SRC_DIR GROUP_NAME GROUP_PHRASE CACHE(0|1)
+# -> $BUNDLE_OUT : token + group credentials, locked with the group phrase
+# -> $WORK/payload.tgz : the same credentials in clear, for one remote command
+BUNDLE_OUT=""
+build_bundle() {
+    local src="$1" gname="$2" gphrase="$3" cache="$4" stage f hash cfile
+    make_work
+    [[ -n "$gphrase" ]] || die "group '$gname' has no phrase (env.conf: phrase = ...)."
+    stage="$WORK/bstage"
+    rm -rf "$stage"; mkdir -p "$stage/aws" "$stage/github"
+    printf '%s\n' "$TOKEN" > "$stage/token"
+    printf '%s\n' "$gname" > "$stage/group"
+    for f in aws/config aws/credentials github/.gitconfig github/.git-credentials github/repos.conf; do
+        if has_content "$src/$f"; then sed 's/\r$//' "$src/$f" > "$stage/$f"; fi
+    done
+    tar -czf "$WORK/payload.tgz" -C "$stage" group aws github
+    hash="$( { ( cd "$stage" && find . -type f | LC_ALL=C sort | xargs md5sum ); printf '%s' "$gphrase" | md5sum; } | md5sum | cut -d' ' -f1)"
+    cfile="$CACHE_DIR/$gname.bundle.age"
+    if [[ "$cache" == "1" && -f "$cfile" && -f "$cfile.hash" && "$(cat "$cfile.hash")" == "$hash" ]]; then
+        BUNDLE_OUT="$cfile"
+        return 0
+    fi
+    tar -czf - -C "$stage" . | age_encrypt "$gphrase" > "$WORK/bundle.age" || die "could not build the group bundle."
+    if [[ "$cache" == "1" ]]; then
+        mkdir -p "$CACHE_DIR"; chmod 700 "$CACHE_DIR"
+        ( umask 077; cat "$WORK/bundle.age" > "$cfile"; printf '%s\n' "$hash" > "$cfile.hash" )
+        BUNDLE_OUT="$cfile"
+    else
+        BUNDLE_OUT="$WORK/bundle.age"
+    fi
+    rm -rf "$stage"
+}
+
+# What naat put on this machine, so that `naat purge` can take it away again.
+record_item() {   # record_item TYPE VALUE [MD5]
+    mkdir -p "$NAAT_HOME"
+    chmod 700 "$NAAT_HOME"
+    local tmp="$INSTALLED_FILE.tmp.$$"
+    (
+        umask 077
+        {
+            if [[ -f "$INSTALLED_FILE" ]]; then awk -F'\t' -v t="$1" -v v="$2" '!($1 == t && $3 == v)' "$INSTALLED_FILE"; fi
+            printf '%s\t%s\t%s\n' "$1" "${3:--}" "$2"
+        } > "$tmp"
+    )
+    mv -f "$tmp" "$INSTALLED_FILE"
+}
+record_installed() { record_item file "$1" "$(md5sum < "$1" | cut -d' ' -f1)"; }
+
+# ----------------------------------------------------------------------------
 # encrypted token: fetch from the public naat repo, decrypt
 # ----------------------------------------------------------------------------
 # fetch_token_file DEST  -> 0 downloaded, 1 not published yet, 2 network/other error
@@ -273,6 +453,13 @@ sync_token() {
 get_token() {
     [[ -n "$TOKEN" ]] && return 0
     require_phrase
+    # A server enrolled in a group: the token is inside its group bundle.
+    if find_bundle && ! is_central; then
+        open_bundle "${CFG[phrase]}" \
+            || die "the saved phrase does not open this server's group bundle. Run: $SELF configure"
+        [[ -n "$TOKEN" ]] || die "the group bundle of this server holds no banyan token. From central, run any command for this server to refresh it."
+        return 0
+    fi
     if [[ ! -f "$TOKEN_FILE" ]]; then
         local rc=0
         sync_token || rc=$?
@@ -309,7 +496,7 @@ EOF
 gh_api() {
     local code
     code="$(gh_request "$TOKEN" "$1" "$2" "$3")" || die "could not reach GitHub ($API_URL)."
-    if [[ "$code" == "401" && "$TOKEN_REFRESHED" == "0" ]]; then
+    if [[ "$code" == "401" && "$TOKEN_REFRESHED" == "0" && "$GROUP_MODE" == "0" && "$REMOTE_SESSION" == "0" ]]; then
         TOKEN_REFRESHED=1
         if sync_token; then
             local fresh
@@ -327,7 +514,14 @@ gh_api() {
 
 api_fail() {   # api_fail CODE WHAT
     case "$1" in
-        401) die "GitHub rejected the banyan token (expired or revoked). Create a new one and run: $SELF update-banyan-token" ;;
+        401)
+            if (( REMOTE_SESSION )); then
+                die "GitHub rejected the banyan token that central sent. On central, create a new token and run: naat update-banyan-token"
+            elif (( GROUP_MODE )); then
+                die "the banyan token stored on this server is outdated. From central, run any command for this server
+       (for example: naat --host NAME version); that refreshes it."
+            fi
+            die "GitHub rejected the banyan token (expired or revoked). Create a new one and run: $SELF update-banyan-token" ;;
         403) die "GitHub denied access while $2 (token permissions or rate limit)." ;;
         404) die "not found while $2. Check that the token can read ${CFG[owner]}/${CFG[tools_repo]}." ;;
         409) die "the repository ${CFG[owner]}/${CFG[tools_repo]} is empty." ;;
@@ -468,22 +662,16 @@ cmd_configure() {
     esac
 }
 
-# `naat --host X configure`: same new-server setup, but the phrase that came
-# with the command is only used, never written on this machine.
+# `naat --host NAME configure`: enrolls this server in the group of central.
+# No phrase is involved or stored here.
 configure_remote_session() {
-    local rc=0
-    make_work
-    fetch_token_file "$WORK/token.age" || rc=$?
-    (( rc != 1 )) || die "no encrypted token published yet in ${CFG[owner]}/${CFG[naat_repo]} ($TOKEN_REPO_PATH)."
-    (( rc == 0 )) || die "this machine could not download the encrypted token from ${CFG[owner]}/${CFG[naat_repo]} (network?)."
-    age_decrypt "${CFG[phrase]}" "$WORK/token.age" >/dev/null \
-        || die "the phrase of the control machine does not decrypt the banyan token published in ${CFG[owner]}/${CFG[naat_repo]}."
-    install_token_file "$WORK/token.age"
-    info "Phrase verified. It was sent for this command only and is NOT stored on this machine."
+    [[ -n "$GROUP_DIR" ]] || die "central sent no group credentials with this command."
+    info "Enrolling this server in group '$GROUP' ..."
     if verify_access; then
         ( configure_aws auto 0; configure_github auto 0 ) \
             || warn "AWS / GitHub setup did not complete. Retry with: $SELF configure aws ; $SELF configure github"
     fi
+    info "Done. To use naat by hand on this server, log in and run:  naat configure   (phrase of group '$GROUP')"
 }
 
 configure_phrase() {
@@ -496,20 +684,39 @@ configure_phrase() {
         phrase="$REPLY_SECRET"
     fi
     [[ -n "$phrase" ]] || die "the phrase cannot be empty."
-
     make_work
-    fetch_token_file "$WORK/token.age" || rc=$?
-    if (( rc == 0 )); then
-        age_decrypt "$phrase" "$WORK/token.age" >/dev/null \
-            || die "that phrase does not decrypt the banyan token published in ${CFG[owner]}/${CFG[naat_repo]}. Nothing was saved."
-        install_token_file "$WORK/token.age"
+
+    # A server enrolled in a group: the phrase to type is the group phrase.
+    if find_bundle && ! is_central; then
+        open_bundle "$phrase" \
+            || die "that phrase does not open this server's group bundle (group '$(local_group_name)'). Type the phrase of that group. Nothing was saved."
         CFG[phrase]="$phrase"; save_config
-        info "Phrase verified against the token published in ${CFG[owner]}/${CFG[naat_repo]}."
+        info "Group phrase accepted: this machine belongs to group '$GROUP'."
         if verify_access; then
             # New server: set up the AWS CLI keys and the git/GitHub login too
             # (asks before replacing anything that is already there).
             ( configure_aws auto 0; configure_github auto 0 ) \
                 || warn "AWS / GitHub setup did not complete. Retry with: $SELF configure aws ; $SELF configure github"
+        fi
+        info "Configuration written to $CONFIG_FILE"
+        return 0
+    fi
+
+    # Otherwise this is the master phrase, checked against the published token.
+    fetch_token_file "$WORK/token.age" || rc=$?
+    if (( rc == 0 )); then
+        age_decrypt "$phrase" "$WORK/token.age" >/dev/null \
+            || die "that phrase does not decrypt the banyan token published in ${CFG[owner]}/${CFG[naat_repo]}. Nothing was saved.
+       (On a server that belongs to a group, enroll it first: naat --host NAME configure from central, or naat enroll GROUP here.)"
+        install_token_file "$WORK/token.age"
+        CFG[phrase]="$phrase"; save_config
+        info "Phrase verified against the token published in ${CFG[owner]}/${CFG[naat_repo]}."
+        TOKEN=""
+        verify_access || true
+        if is_central; then
+            info "Groups on this machine: naat env list"
+        else
+            info "Next: get your groups from S3 (naat env pull --all) or create one (naat env new NAME)."
         fi
     elif [[ -f "$TOKEN_FILE" ]]; then
         (( rc == 2 )) && warn "could not reach ${CFG[owner]}/${CFG[naat_repo]}; checking against the local encrypted token."
@@ -533,12 +740,13 @@ configure_phrase() {
 
 verify_access() {
     local code
-    TOKEN=""; get_token
+    make_work
+    get_token
     gh_api "application/vnd.github+json" "$(repo_api)" "$WORK/repo.json"; code="$HTTP_CODE"
     if [[ "$code" == "200" ]]; then
         info "Access to ${CFG[owner]}/${CFG[tools_repo]} verified."
     else
-        warn "the token was decrypted, but GitHub answered HTTP $code for ${CFG[owner]}/${CFG[tools_repo]}."
+        warn "the banyan token was read, but GitHub answered HTTP $code for ${CFG[owner]}/${CFG[tools_repo]}."
         return 1
     fi
 }
@@ -591,37 +799,43 @@ parse_cred_opts() {
 cmd_configure_aws()    { parse_cred_opts aws "$@";    configure_aws manual "$CRED_FORCE"; }
 cmd_configure_github() { parse_cred_opts github "$@"; configure_github manual "$CRED_FORCE"; }
 
-# AWS CLI keys:      banyan:credentials/.aws/{config,credentials}            -> ~/.aws/
 configure_aws() {
-    install_credentials "AWS" aws "$AWS_REPO_DIR" "$HOME/.aws" aws "$1" "$2" config credentials
+    require_group_dir "$1" || return 0
+    install_credentials "AWS" aws "$GROUP_DIR/aws" "$HOME/.aws" aws "$1" "$2" config credentials
 }
 
-# git / GitHub login: banyan:credentials/github/{.gitconfig,.git-credentials} -> ~/
-# Then prepares the folders listed in banyan:credentials/github/repos.conf.
 configure_github() {
-    local rc=0
-    install_credentials "GitHub" github "$GITHUB_REPO_DIR" "$HOME" git "$1" "$2" .git-credentials || rc=$?
+    require_group_dir "$1" || return 0
+    local rc=0 g="$GROUP_DIR/github"
+    if [[ "$1" != "auto" ]] && ! has_content "$g/.git-credentials" && ! has_content "$g/.gitconfig" && ! has_content "$g/$REPOS_CONF"; then
+        die "group '$GROUP' has nothing for git/GitHub (github/.git-credentials, .gitconfig, $REPOS_CONF)."
+    fi
+    local m="lenient"
+    [[ "$1" == "auto" ]] && m="auto"
+    install_credentials "GitHub" github "$g" "$HOME" git "$m" "$2" .git-credentials || rc=$?
     merge_gitconfig "$2" || rc=1
     setup_git_repos "$2" || rc=1
     return "$rc"
 }
 
-# merge_gitconfig FORCE
-# banyan:credentials/github/.gitconfig -> ~/.gitconfig, setting by setting, so
-# what the machine already has (user.name, safe.directory, aliases...) is kept.
-# A setting that exists with another value is shown and asked about.
 merge_gitconfig() {
     local force="$1" src dst="$HOME/.gitconfig" kv key val cur rc kept=0 added=0
-    load_tree
-    grep -qxF "$GITHUB_REPO_DIR/.gitconfig" "$WORK/tree.txt" || return 0
+    has_content "$GROUP_DIR/github/.gitconfig" || return 0
+    make_work
     src="$WORK/cred-github/.gitconfig"
-    download_file "$GITHUB_REPO_DIR/.gitconfig" "$src"
-    if grep -q $'\r$' "$src"; then sed -i 's/\r$//' "$src"; fi
+    mkdir -p "$WORK/cred-github"
+    sed 's/\r$//' "$GROUP_DIR/github/.gitconfig" > "$src"
 
     if [[ ! -e "$dst" ]]; then
         cat "$src" > "$dst"
         chmod 644 "$dst"
-        info "GitHub: installed $dst (from ${CFG[owner]}/${CFG[tools_repo]}@$REF)."
+        record_installed "$dst"
+        if command -v git >/dev/null 2>&1; then
+            while IFS= read -r kv; do
+                [[ "$kv" == *=* ]] && record_item gitkey "${kv%%=*}"
+            done < <(git config -f "$src" --list 2>/dev/null)
+        fi
+        info "GitHub: installed $dst (group $GROUP)."
         return 0
     fi
     if ! command -v git >/dev/null 2>&1; then
@@ -634,7 +848,7 @@ merge_gitconfig() {
         if cur="$(git config --global --get "$key" 2>/dev/null)"; then
             [[ "$cur" == "$val" ]] && continue
             info "GitHub: git setting '$key' already exists with a DIFFERENT value."
-            info "     current: $cur   ${CFG[tools_repo]}: $val"
+            info "     current: $cur   group $GROUP: $val"
             rc=0
             if [[ "$force" != "1" ]]; then
                 ask_yes_no "     Change it?" || rc=$?
@@ -648,10 +862,11 @@ merge_gitconfig() {
             fi
         fi
         git config --global "$key" "$val" || { warn "could not set git setting $key."; continue; }
+        record_item gitkey "$key"
         added=1
         info "GitHub: git setting $key = $val"
     done 3< <(git config -f "$src" --list 2>/dev/null)
-    (( added || kept )) || info "GitHub: $dst already has the settings from ${CFG[tools_repo]}."
+    (( added || kept )) || info "GitHub: $dst already has the settings of group $GROUP."
     (( kept )) && return 1
     return 0
 }
@@ -665,16 +880,9 @@ trim() {
 
 mask_url() { printf '%s' "$1" | sed 's#://[^@/]*@#://***@#'; }
 
-# setup_git_repos FORCE
-# Reads banyan:credentials/github/repos.conf, one folder per line:
-#     /absolute/folder | https://github.com/ORG/REPO.git | branch(optional)
-# and makes each folder that exists on this machine a working git checkout.
 setup_git_repos() {
-    local force="$1" conf line path url branch rc=0
-    load_tree
-    grep -qxF "$GITHUB_REPO_DIR/$REPOS_CONF" "$WORK/tree.txt" || return 0
-    conf="$WORK/cred-github/$REPOS_CONF"
-    download_file "$GITHUB_REPO_DIR/$REPOS_CONF" "$conf"
+    local force="$1" conf="$GROUP_DIR/github/$REPOS_CONF" line path url branch rc=0
+    has_content "$conf" || return 0
     if ! command -v git >/dev/null 2>&1; then
         warn "'git' is not installed; the folders in $REPOS_CONF were not prepared."
         return 1
@@ -823,44 +1031,37 @@ setup_one_repo() {
     return 0
 }
 
-# install_credentials LABEL SUBCMD REPO_DIR DEST_DIR TOOL MODE FORCE FILE...
-# Copies the listed files from banyan:REPO_DIR to DEST_DIR.
-#   - file missing locally          -> installed, nothing asked
-#   - file identical                -> left alone
-#   - file exists and is different  -> you are told and asked before replacing
-#                                      (a .bak copy is kept); --force = yes
-# MODE auto (called from `naat configure`) stays quiet when banyan does not
-# have the folder; MODE manual reports it as an error.
 install_credentials() {
-    local label="$1" subcmd="$2" repo_dir="$3" dest_dir="$4" tool="$5" mode="$6" force="$7"
+    local label="$1" subcmd="$2" src_dir="$3" dest_dir="$4" tool="$5" mode="$6" force="$7"
     shift 7
-    local name src dst rc kept=0 changed=0 h_old h_new
+    local name src dst rc kept=0 changed=0 h_old h_new bak
     local -a names=()
-    load_tree
     for name in "$@"; do
-        if grep -qxF "$repo_dir/$name" "$WORK/tree.txt"; then names+=("$name"); fi
+        if has_content "$src_dir/$name"; then names+=("$name"); fi
     done
     if (( ${#names[@]} == 0 )); then
-        [[ "$mode" == "auto" ]] && return 0
-        die "nothing to install: $repo_dir/ has none of [$*] in ${CFG[owner]}/${CFG[tools_repo]} ($REF)."
+        [[ "$mode" == "manual" ]] || return 0
+        die "group '$GROUP' has no $label credentials to install (${src_dir##*/}/: $*)."
     fi
+    make_work
+    mkdir -p "$WORK/cred-$subcmd"
 
     for name in "${names[@]}"; do
         src="$WORK/cred-$subcmd/$name"
         dst="$dest_dir/$name"
-        download_file "$repo_dir/$name" "$src"
-        if grep -q $'\r$' "$src"; then sed -i 's/\r$//' "$src"; fi
+        sed 's/\r$//' "$src_dir/$name" > "$src"
         chmod 600 "$src"
 
         if [[ -e "$dst" ]]; then
             if cmp -s "$src" "$dst"; then
+                record_installed "$dst"
                 info "$label: $dst is already up to date."
                 continue
             fi
-            info "$label: $dst already exists and is DIFFERENT from the one in ${CFG[tools_repo]}."
+            info "$label: $dst already exists and is DIFFERENT from the one of group $GROUP."
             h_old="$(cred_hint "$dst")"; h_new="$(cred_hint "$src")"
             if [[ -n "$h_old$h_new" ]]; then
-                info "     current: ${h_old:-?}   ${CFG[tools_repo]}: ${h_new:-?}"
+                info "     current: ${h_old:-?}   group $GROUP: ${h_new:-?}"
             fi
             if [[ "$force" != "1" ]]; then
                 rc=0
@@ -873,20 +1074,23 @@ install_credentials() {
                     continue
                 fi
             fi
-            cp -p "$dst" "$dst.bak-$(date +%Y%m%d-%H%M%S)"
+            bak="$dst.bak-$(date +%Y%m%d-%H%M%S)"
+            cp -p "$dst" "$bak"
+            record_item bak "$bak"
         fi
         if [[ ! -d "$dest_dir" ]]; then mkdir -p "$dest_dir"; chmod 700 "$dest_dir"; fi
         ( umask 077; cat "$src" > "$dst.tmp.$$" )
         mv -f "$dst.tmp.$$" "$dst"
         chmod 600 "$dst"
+        record_installed "$dst"
         changed=1
-        info "$label: installed $dst (from ${CFG[owner]}/${CFG[tools_repo]}@$REF)."
+        info "$label: installed $dst (group $GROUP)."
     done
 
     if (( changed )) && ! command -v "$tool" >/dev/null 2>&1; then
         warn "the $label files are in place, but the '$tool' command is not installed on this machine."
     fi
-    if (( kept )) && [[ "$mode" == "manual" ]]; then return 1; fi
+    if (( kept )) && [[ "$mode" != "auto" ]]; then return 1; fi
     return 0
 }
 
@@ -900,17 +1104,27 @@ configure_list() {
     for k in "${CONFIG_KEYS[@]}"; do
         v="${CFG[$k]}"
         case "$k" in
-            phrase)      if (( REMOTE_SESSION )) && [[ -z "$FILE_PHRASE" ]]; then v="******** (sent by the control machine for this command; not stored here)"
+            phrase)      if (( REMOTE_SESSION )) && [[ -z "$FILE_PHRASE" ]]; then v="(none stored here; central sends what each command needs)"
                          elif [[ -n "$v" ]]; then v="******** (set, ${#v} characters)"; else v="(not set - run: $SELF configure)"; fi ;;
             scripts_dir) [[ -n "$v" ]] || v="$(scripts_dir)  (default)" ;;
             editor)      [[ -n "$v" ]] || v="$(pick_editor || echo none)  (auto)" ;;
         esac
         printf '%-14s %s\n' "$k" "$v"
     done
-    if [[ -f "$TOKEN_FILE" ]]; then
-        printf '%-14s %s\n' "banyan token" "encrypted at $TOKEN_FILE (updated $(date -r "$TOKEN_FILE" '+%Y-%m-%d %H:%M'))"
+    if is_central; then
+        printf '%-14s %s\n' "role" "central ($(find "$ENVS_DIR" -mindepth 2 -maxdepth 2 -name env.conf | wc -l) group(s))"
+        printf '%-14s %s\n' "active group" "$(v="$(active_env)"; echo "${v:-(none - naat env use NAME)}")"
+    elif (( REMOTE_SESSION )) || find_bundle; then
+        printf '%-14s %s\n' "role" "server of group '$(if (( REMOTE_SESSION )); then echo "$GROUP"; else local_group_name; fi)'"
     else
-        printf '%-14s %s\n' "banyan token" "(no local copy yet)"
+        printf '%-14s %s\n' "role" "not in a group yet"
+    fi
+    if [[ -f "$TOKEN_FILE" ]]; then
+        printf '%-14s %s\n' "banyan token" "locked with the master phrase at $TOKEN_FILE (updated $(date -r "$TOKEN_FILE" '+%Y-%m-%d %H:%M'))"
+    elif find_bundle; then
+        printf '%-14s %s\n' "banyan token" "inside the group bundle $BUNDLE_SRC (updated $(date -r "$BUNDLE_SRC" '+%Y-%m-%d %H:%M'))"
+    else
+        printf '%-14s %s\n' "banyan token" "(no local copy)"
     fi
     local awsf
     for awsf in credentials config; do
@@ -1177,17 +1391,16 @@ cmd_run() {
 # /dev/shm when possible) that the remote naat deletes as soon as it starts.
 # ============================================================================
 ARGS=()
-# Pulls --host/--key/--port/--sudo out of the command line; the rest -> ARGS.
-# Arguments that belong to a script (after NAME in run/execute, or after --)
-# and the arguments of `naat host ...` are left untouched.
 extract_remote_opts() {
     ARGS=()
     local cmd="" stop=0 pos=0
     while (( $# )); do
         if (( stop )); then ARGS+=("$1"); shift; continue; fi
         case "$1" in
-            --host)   (( $# >= 2 )) || usage_error "--host needs a name (see: naat host list) or user@address."; R_HOST="$2"; shift 2 ;;
+            --host)   (( $# >= 2 )) || usage_error "--host needs a server name (see: naat host list) or user@address."; R_HOST="$2"; shift 2 ;;
             --host=*) R_HOST="${1#--host=}"; shift ;;
+            --env)    (( $# >= 2 )) || usage_error "--env needs a group name (see: naat env list)."; OPT_ENV="$2"; shift 2 ;;
+            --env=*)  OPT_ENV="${1#--env=}"; shift ;;
             --key)    (( $# >= 2 )) || usage_error "--key needs a file."; R_KEY="$2"; shift 2 ;;
             --key=*)  R_KEY="${1#--key=}"; shift ;;
             --port)   (( $# >= 2 )) || usage_error "--port needs a number."; R_PORT="$2"; shift 2 ;;
@@ -1200,7 +1413,7 @@ extract_remote_opts() {
                 ARGS+=("$1"); pos=$(( pos + 1 ))
                 if (( pos == 1 )); then
                     cmd="$1"
-                    [[ "$cmd" == "host" || "$cmd" == "hosts" ]] && stop=1
+                    case "$cmd" in host|hosts|env|vault) stop=1 ;; esac
                 elif (( pos == 2 )) && [[ "$cmd" == run || "$cmd" == execute || "$cmd" == exec ]]; then
                     stop=1
                 fi
@@ -1224,16 +1437,15 @@ expand_path() {   # ~/x -> $HOME/x, relative -> absolute
 
 # host_lookup NAME -> sets H_NAME H_TARGET H_PORT H_KEY, returns 1 when unknown
 H_NAME=""; H_TARGET=""; H_PORT=""; H_KEY=""
-host_lookup() {
+host_lookup() {   # looks NAME up in the active group ($GROUP)
     local n t p k
-    [[ -f "$HOSTS_FILE" ]] || return 1
-    while IFS='|' read -r n t p k || [[ -n "$n" ]]; do
-        [[ -z "$n" || "$n" == \#* ]] && continue
+    while IFS='|' read -r n t p k; do
         if [[ "$n" == "$1" ]]; then
-            H_NAME="$n"; H_TARGET="$t"; H_PORT="$p"; H_KEY="${k%$'\r'}"
+            H_NAME="$n"; H_TARGET="$t"; H_PORT="$p"; H_KEY=""
+            if [[ -n "$k" ]]; then H_KEY="$ENVS_DIR/$GROUP/keys/$k"; fi
             return 0
         fi
-    done < "$HOSTS_FILE"
+    done < <(hosts_lines "$ENVS_DIR/$GROUP")
     return 1
 }
 
@@ -1242,7 +1454,7 @@ cmd_host() {
     (( $# )) && shift
     case "$sub" in
         add)
-            local name="" target="" key="" port=""
+            local name="" target="" key="" port="" kn="" d other replaced=0 tmp
             while (( $# )); do
                 case "$1" in
                     --key)    (( $# >= 2 )) || usage_error "--key needs a file."; key="$2"; shift 2 ;;
@@ -1257,59 +1469,87 @@ cmd_host() {
                 esac
             done
             [[ -n "$name" && -n "$target" ]] || usage_error "usage: naat host add NAME USER@ADDRESS [--key FILE] [--port N]"
-            [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage_error "host names use letters, digits, '.', '_' and '-' only."
+            valid_name "$name" || usage_error "server names use letters, digits, '.', '_' and '-' only."
             [[ "$target" == *@* ]] || usage_error "give the login user too, e.g. ubuntu@$target"
             [[ "$target$key$port" != *'|'* ]] || usage_error "'|' is not allowed here."
             [[ -z "$port" || "$port" =~ ^[0-9]+$ ]] || usage_error "--port must be a number."
+            resolve_env
+            d="$ENVS_DIR/$GROUP"
+            other="$(host_group "$name" || true)"
+            if [[ -n "$other" && "$other" != "$GROUP" ]]; then
+                die "a server named '$name' already exists in group '$other'. Server names are unique across groups."
+            fi
+            [[ "$other" == "$GROUP" ]] && replaced=1
+            mkdir -p "$d/keys"; chmod 700 "$d/keys"
             if [[ -n "$key" ]]; then
-                key="$(expand_path "$key")"
-                [[ -f "$key" ]] || die "key file not found: $key"
-                # ssh refuses keys readable by others (typical for a fresh .pem)
-                if [[ -n "$(find "$key" -perm /077 2>/dev/null)" ]]; then
-                    chmod 600 "$key" 2>/dev/null || true
-                    if [[ -n "$(find "$key" -perm /077 2>/dev/null)" ]]; then
-                        warn "ssh will refuse $key: it is readable by other users and that cannot be changed here"
-                        warn "(typical for a key on a Windows drive under WSL). Copy it to ~/.ssh/ and add the host again."
-                    else
-                        info "Note: permissions of $key tightened to 600 (ssh requires it)."
+                if [[ "$key" != */* && -f "$d/keys/$key" ]]; then
+                    kn="$key"                       # already in the group's keys/ folder
+                else
+                    key="$(expand_path "$key")"
+                    [[ -f "$key" ]] || die "key file not found: $key"
+                    kn="${key##*/}"
+                    if [[ -f "$d/keys/$kn" ]] && ! cmp -s "$key" "$d/keys/$kn"; then
+                        die "the group already has a different key named '$kn' in keys/. Rename your file or remove the old one."
                     fi
+                    ( umask 077; cat "$key" > "$d/keys/$kn.tmp.$$" )
+                    mv -f "$d/keys/$kn.tmp.$$" "$d/keys/$kn"
+                fi
+                chmod 600 "$d/keys/$kn" 2>/dev/null || true
+                if [[ -n "$(find "$d/keys/$kn" -perm /077 2>/dev/null)" ]]; then
+                    warn "ssh will refuse $d/keys/$kn: it is readable by other users and that cannot be changed here"
+                    warn "(typical for a Windows drive under WSL). Keep ~/.naat on the Linux side."
                 fi
             fi
-            mkdir -p "$NAAT_HOME"; chmod 700 "$NAAT_HOME"
-            local tmp="$HOSTS_FILE.tmp.$$" replaced=0
-            if host_lookup "$name"; then replaced=1; fi
+            tmp="$d/hosts.conf.tmp.$$"
             ( umask 077
-              { if [[ -f "$HOSTS_FILE" ]]; then awk -F'|' -v n="$name" '$1 != n' "$HOSTS_FILE"; fi
-                printf '%s|%s|%s|%s\n' "$name" "$target" "$port" "$key"; } > "$tmp" )
-            mv -f "$tmp" "$HOSTS_FILE"
-            if (( replaced )); then info "Host '$name' updated: $target"; else info "Host '$name' added: $target"; fi
-            info "Check it with:  naat host test $name"
+              { if [[ -f "$d/hosts.conf" ]]; then
+                    awk -F'|' -v n="$name" '{ f = $1; gsub(/^[ \t]+|[ \t]+$/, "", f); if (f != n) print }' "$d/hosts.conf"
+                fi
+                printf '%s | %s | %s | %s\n' "$name" "$target" "$port" "$kn"; } > "$tmp" )
+            mv -f "$tmp" "$d/hosts.conf"
+            if (( replaced )); then info "[$GROUP] server '$name' updated: $target"; else info "[$GROUP] server '$name' added: $target"; fi
+            info "Check it with:  naat host test $name      Save the group to S3:  naat env push"
             ;;
         list|ls)
-            local n t p k any=0
-            if [[ -f "$HOSTS_FILE" ]]; then
-                while IFS='|' read -r n t p k || [[ -n "$n" ]]; do
-                    [[ -z "$n" || "$n" == \#* ]] && continue
-                    printf '%-16s %-32s %s%s\n' "$n" "$t" "${p:+port $p  }" "${k:+key $k}"; any=1
-                done < "$HOSTS_FILE"
+            local n t p k d g any=0 all=0
+            [[ "${1:-}" == "--all" ]] && all=1
+            if (( all )); then
+                for d in "$ENVS_DIR"/*/; do
+                    [[ -f "${d}env.conf" ]] || continue
+                    g="${d%/}"; g="${g##*/}"
+                    while IFS='|' read -r n t p k; do
+                        printf '%-18s %-16s %-30s %s%s\n' "$g" "$n" "$t" "${p:+port $p  }" "${k:+key $k}"; any=1
+                    done < <(hosts_lines "${d%/}")
+                done
+                (( any )) || info "No servers in any group yet."
+            else
+                resolve_env
+                while IFS='|' read -r n t p k; do
+                    printf '%-16s %-30s %s%s\n' "$n" "$t" "${p:+port $p  }" "${k:+key $k}"; any=1
+                done < <(hosts_lines "$ENVS_DIR/$GROUP")
+                if (( any )); then info "(group $GROUP; all groups: naat host list --all)"
+                else info "No servers in group '$GROUP' yet. Add one: naat host add NAME USER@ADDRESS --key FILE"; fi
             fi
-            (( any )) || info "No hosts yet. Add one: naat host add NAME USER@ADDRESS --key ~/.ssh/file.pem"
             ;;
         remove|rm)
             (( $# == 1 )) || usage_error "usage: naat host remove NAME"
-            host_lookup "$1" || die "no host named '$1'."
-            ( umask 077; awk -F'|' -v n="$1" '$1 != n' "$HOSTS_FILE" > "$HOSTS_FILE.tmp.$$" )
-            mv -f "$HOSTS_FILE.tmp.$$" "$HOSTS_FILE"
-            info "Host '$1' removed."
+            resolve_env
+            host_lookup "$1" || die "no server named '$1' in group '$GROUP'."
+            local d="$ENVS_DIR/$GROUP"
+            ( umask 077
+              awk -F'|' -v n="$1" '{ f = $1; gsub(/^[ \t]+|[ \t]+$/, "", f); if (f != n) print }' "$d/hosts.conf" > "$d/hosts.conf.tmp.$$" )
+            mv -f "$d/hosts.conf.tmp.$$" "$d/hosts.conf"
+            info "[$GROUP] server '$1' removed from the list (its key file, if any, stays in keys/)."
+            info "This does not touch the server itself. To clean naat from it first: naat --host $1 purge"
             ;;
         test)
             (( $# == 1 )) || usage_error "usage: naat host test NAME"
-            R_HOST="$1"
+            R_HOST="$1"; R_NOBUNDLE=1
             require_phrase
             remote_connect
-            info "Connection OK: $H_TARGET ($RM_ARCH)"
-            if [[ -n "$RM_VERSION" ]]; then info "naat on the remote: $RM_VERSION"
-            else info "naat on the remote: not installed yet (it is installed automatically on first use)"; fi
+            info "Connection OK: $H_TARGET ($RM_ARCH)  [group $GROUP]"
+            if [[ -n "$RM_VERSION" ]]; then info "naat on the server: $RM_VERSION"
+            else info "naat on the server: not installed yet (it is installed automatically on first use)"; fi
             case "$RM_SUDO" in
                 root) info "sudo: not needed, the login user is root" ;;
                 yes)  info "sudo: available without password (--sudo works unattended)" ;;
@@ -1323,17 +1563,22 @@ cmd_host() {
 
 SSH=()
 CM_DIR=""
-RM_ARCH=""; RM_VERSION=""; RM_SESSION=""; RM_SUDO=""; RM_LABEL=""
-# Resolves $R_HOST, opens the SSH connection, uploads the session file and
-# learns what the remote looks like.
+RM_ARCH=""; RM_VERSION=""; RM_SESSION=""; RM_SUDO=""; RM_LABEL=""; RM_SUM=""
 remote_connect() {
     need_cmd "${NAAT_SSH:-ssh}"
+    local other
+    resolve_env
     if host_lookup "$R_HOST"; then
         :
     elif [[ "$R_HOST" == *@* ]]; then
         H_NAME="$R_HOST"; H_TARGET="$R_HOST"; H_PORT=""; H_KEY=""
     else
-        die "unknown host '$R_HOST'. Register it:  naat host add $R_HOST USER@ADDRESS --key ~/.ssh/file.pem
+        other="$(host_group "$R_HOST" || true)"
+        if [[ -n "$other" ]]; then
+            die "server '$R_HOST' belongs to group '$other', and the active group is '$GROUP'.
+       Switch first:  naat env use $other      (or for this command only:  naat --env $other --host $R_HOST ...)"
+        fi
+        die "no server named '$R_HOST' in group '$GROUP'. Add it:  naat host add $R_HOST USER@ADDRESS --key FILE
        (or use it directly:  naat --host USER@ADDRESS --key FILE ...)"
     fi
     [[ -z "$R_PORT" ]] || H_PORT="$R_PORT"
@@ -1342,7 +1587,19 @@ remote_connect() {
     RM_LABEL="$H_NAME"
     [[ "$H_NAME" == "$H_TARGET" ]] || RM_LABEL="$H_NAME ($H_TARGET)"
 
+    # What travels: the banyan token for this command (never the master
+    # phrase), the group bundle, and - only for configure commands - the
+    # group's credential files.
     make_work
+    get_token
+    local bundle_b64="" payload_b64=""
+    if (( ! R_NOBUNDLE )); then
+        build_bundle "$ENVS_DIR/$GROUP" "$GROUP" "$(conf_get phrase "$ENVS_DIR/$GROUP/env.conf")" 1
+        bundle_b64="$(base64 -w0 < "$BUNDLE_OUT")"
+        if (( R_PAYLOAD )); then payload_b64="$(base64 -w0 < "$WORK/payload.tgz")"; fi
+        rm -f "$WORK/payload.tgz"
+    fi
+
     # One SSH connection shared by the few steps of a command. The socket lives
     # in a short private /tmp folder (unix socket paths have a length limit).
     CM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/naat-XXXXXX")" || die "could not create a temporary folder."
@@ -1355,30 +1612,34 @@ remote_connect() {
     # nobody at the keyboard (UI, cron): never hang on a password question
     [[ -t 0 ]] || SSH+=(-o BatchMode=yes)
 
-    local self_hint="naat --host $H_NAME" out k rc=0 probe
-    (( R_SUDO )) && self_hint+=" --sudo"
+    local self_hint="naat${OPT_ENV:+ --env $OPT_ENV} --host $H_NAME" out k rc=0 probe
     # shellcheck disable=SC2016  # this script is expanded by the remote shell
     probe='umask 077; d=/dev/shm; { [ -d "$d" ] && [ -w "$d" ]; } || d=/tmp
 f=$(mktemp "$d/naat-session.XXXXXXXX") || exit 97; cat > "$f"
 echo "arch=$(uname -m)"
 echo "version=$("$1/bin/naat" version 2>/dev/null)"
+echo "sum=$(md5sum "$1/bin/naat" 2>/dev/null | cut -d" " -f1)"
 if [ "$(id -u)" = 0 ]; then echo sudo=root; elif sudo -n true 2>/dev/null; then echo sudo=yes; else echo sudo=password; fi
 echo "session=$f"'
     out="$(
         {
-            printf 'phrase=%s\n' "${CFG[phrase]}"
+            printf 'token=%s\n' "$TOKEN"
+            printf 'group=%s\n' "$GROUP"
             for k in owner naat_repo naat_branch tools_repo ref; do printf '%s=%s\n' "$k" "${CFG[$k]}"; done
-            printf 'self=%s\n' "$self_hint"
-            printf 'self_sudo=%s\n' "naat --host $H_NAME --sudo"
+            printf 'self=%s\n' "$self_hint$( (( R_SUDO )) && echo ' --sudo')"
+            printf 'self_sudo=%s\n' "$self_hint --sudo"
+            if [[ -n "$bundle_b64" ]];  then printf 'bundle=%s\n' "$bundle_b64"; fi
+            if [[ -n "$payload_b64" ]]; then printf 'payload=%s\n' "$payload_b64"; fi
         } | "${SSH[@]}" -T "$H_TARGET" "bash -c $(printf '%q' "$probe") naat-probe $(printf '%q' "$REMOTE_PREFIX")"
     )" || rc=$?
     if (( rc != 0 )); then
         die "could not connect to $RM_LABEL (ssh exit code $rc). Check the address, the key and that the server is up.
-       Registered hosts: naat host list"
+       Servers of this group: naat host list"
     fi
     RM_ARCH="$(sed -n 's/^arch=//p' <<< "$out" | head -n 1)"
     RM_VERSION="$(sed -n 's/^version=//p' <<< "$out" | head -n 1)"
     RM_SUDO="$(sed -n 's/^sudo=//p' <<< "$out" | head -n 1)"
+    RM_SUM="$(sed -n 's/^sum=//p' <<< "$out" | head -n 1)"
     RM_SESSION="$(sed -n 's/^session=//p' <<< "$out" | head -n 1)"
     [[ -n "$RM_SESSION" && -n "$RM_ARCH" ]] || die "unexpected answer from $RM_LABEL; is it a Linux machine with bash?"
 }
@@ -1413,7 +1674,8 @@ remote_install() {
     [[ -n "$agedir" ]] || die "the $arch encryption binaries are not on this machine, so naat cannot be installed on $RM_LABEL.
        Reinstall naat here (install-banyan.sh installs both architectures)."
 
-    if [[ -n "$RM_VERSION" ]]; then info "naat: updating naat on $H_NAME ($RM_VERSION -> naat $NAAT_VERSION) ..."
+    if [[ "$RM_VERSION" == "naat $NAAT_VERSION" ]]; then info "naat: refreshing naat $NAAT_VERSION on $H_NAME ..."
+    elif [[ -n "$RM_VERSION" ]]; then info "naat: updating naat on $H_NAME ($RM_VERSION -> naat $NAAT_VERSION) ..."
     else info "naat: installing naat $NAAT_VERSION on $H_NAME ..."; fi
 
     stage="$WORK/push"; mkdir -p "$stage"
@@ -1436,20 +1698,24 @@ rc=$?; rm -rf "$d"; exit $rc'
     (( rc == 0 )) || die "installing naat on $RM_LABEL failed (exit $rc). The login user needs sudo to write in $REMOTE_PREFIX."
 }
 
-# remote_dispatch ARGS...  -> runs `naat ARGS` on the remote; never returns.
+# remote_dispatch ARGS...  -> runs `naat ARGS` on the server; never returns.
 remote_dispatch() {
     local cmd="${1:-}" tflag="-T" rc=0 remote_cmd sudo_pfx=""
     case "$cmd" in
         ""|help|--help|-h) usage; exit 0 ;;
-        host|hosts) usage_error "'naat host ...' manages the host list of this machine; do not combine it with --host." ;;
-        update-banyan-token|update-token)
-            die "'update-banyan-token' is done on the control machine (without --host): the token is published through the naat repository, not per server." ;;
+        host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
+            usage_error "'naat $cmd' works on this machine (central); do not combine it with --host." ;;
+        configure)
+            case "${2:-}" in ""|aws|github|git) R_PAYLOAD=1 ;; esac ;;
+        purge) R_NOBUNDLE=1 ;;
     esac
     require_phrase
     remote_connect
     trap 'remote_close; cleanup' EXIT
-    info "naat: running on $RM_LABEL$( (( R_SUDO )) && echo ' as root (sudo)')"
-    if [[ "$RM_VERSION" != "naat $NAAT_VERSION" ]]; then remote_install; fi
+    info "naat: [$GROUP] running on $RM_LABEL$( (( R_SUDO )) && echo ' as root (sudo)')"
+    # The server must run exactly the naat of central (compared by content, so
+    # a local fix reaches the servers even when the version number is the same).
+    if [[ "$RM_SUM" != "$(md5sum < "$(readlink -f "${BASH_SOURCE[0]}")" | cut -d' ' -f1)" ]]; then remote_install; fi
 
     if (( R_SUDO )) && [[ "$RM_SUDO" != "root" ]]; then sudo_pfx="sudo "; fi
     if (( R_SUDO )) && [[ "$RM_SUDO" == "password" && ! -t 0 ]]; then
@@ -1466,51 +1732,1293 @@ remote_dispatch() {
     exit "$rc"
 }
 
-# Remote side: read (and immediately delete) the session file sent by the
-# control machine. Its values win over whatever this machine has configured.
+# Server side: read (and immediately delete) the one-use file sent by central.
+# It carries the banyan token for this command, the group bundle to keep, and
+# for configure commands the group's credential files.
 load_session() {
-    local f="$1" line key val
-    [[ -f "$f" && -r "$f" ]] || die "remote session expired or already used. Run the command again from the control machine."
+    local f="$1" line key val bundle_b64="" payload_b64="" tmp uhome
+    [[ -f "$f" && -r "$f" ]] || die "remote session expired or already used. Run the command again from central."
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" == *=* ]] || continue
         key="${line%%=*}"; val="${line#*=}"
         case "$key" in
-            phrase|owner|naat_repo|naat_branch|tools_repo|ref) CFG[$key]="$val" ;;
+            owner|naat_repo|naat_branch|tools_repo|ref) CFG[$key]="$val" ;;
+            token)     TOKEN="$val" ;;
+            group)     GROUP="$val" ;;
             self)      SELF="$val" ;;
             self_sudo) SELF_SUDO="$val" ;;
+            bundle)    bundle_b64="$val" ;;
+            payload)   payload_b64="$val" ;;
         esac
     done < "$f"
     rm -f "$f"
     REMOTE_SESSION=1
+    [[ -n "$TOKEN" ]] || die "central sent no banyan token. Update naat on central and try again."
+
+    if [[ -n "$bundle_b64" ]]; then
+        valid_name "$GROUP" || die "central sent an invalid group name."
+        make_work
+        tmp="$WORK/bundle.new"
+        printf '%s' "$bundle_b64" | base64 -d > "$tmp" || die "the group bundle sent by central is damaged."
+        store_bundle "$tmp" "$NAAT_HOME" ""
+        # run with sudo: the login user needs the bundle too, for by-hand use
+        if [[ -n "$SUDO_FROM" ]]; then
+            uhome="$(getent passwd "$SUDO_FROM" 2>/dev/null | cut -d: -f6)" || true
+            if [[ -n "$uhome" && -d "$uhome" ]]; then store_bundle "$tmp" "$uhome/.naat" "$SUDO_FROM"; fi
+        fi
+        rm -f "$tmp"
+    fi
+    if [[ -n "$payload_b64" ]]; then
+        make_work
+        rm -rf "$WORK/group"; mkdir -p "$WORK/group"
+        printf '%s' "$payload_b64" | base64 -d | tar -xzf - -C "$WORK/group" --no-same-owner \
+            || die "the credentials sent by central are damaged."
+        GROUP_DIR="$WORK/group"
+    fi
+}
+
+# store_bundle FILE NAAT_DIR OWNER : keep the group bundle (and the group name) in NAAT_DIR
+store_bundle() {
+    local src="$1" dir="$2" owner="$3"
+    mkdir -p "$dir"; chmod 700 "$dir"
+    if ! cmp -s "$src" "$dir/group.age" 2>/dev/null; then
+        ( umask 077; cat "$src" > "$dir/group.age.tmp.$$" )
+        mv -f "$dir/group.age.tmp.$$" "$dir/group.age"
+    fi
+    ( umask 077; printf 'group=%s\n' "$GROUP" > "$dir/group.conf" )
+    if [[ -n "$owner" ]]; then chown -R "$owner:" "$dir" 2>/dev/null || true; fi
+}
+
+# ============================================================================
+# naat enroll GROUP : set a server up by hand, without central.
+# The master phrase is asked, used in memory to reach the vault, and
+# forgotten; what stays is exactly what central would have left.
+# ============================================================================
+cmd_enroll() {
+    (( $# == 1 )) || usage_error "usage: naat enroll GROUP"
+    local g="$1" master gp rc=0 key rel n=0
+    valid_name "$g" || usage_error "invalid group name '$g'."
+    is_central && die "this machine holds groups (it is a central). Use: naat env use $g ; naat configure aws / github"
+    need_aws
+    need_cmd curl
+
+    if [[ -n "${NAAT_MASTER_PHRASE:-}" ]]; then
+        master="$NAAT_MASTER_PHRASE"
+    else
+        prompt_secret "Enter MASTER phrase (used once, not stored): "
+        master="$REPLY_SECRET"
+    fi
+    [[ -n "$master" ]] || die "the phrase cannot be empty."
+
+    make_work
+    fetch_token_file "$WORK/token.age" || rc=$?
+    (( rc == 0 )) || die "could not download the encrypted banyan token from ${CFG[owner]}/${CFG[naat_repo]}."
+    TOKEN="$(age_decrypt "$master" "$WORK/token.age")" || die "that is not the master phrase. Nothing was changed."
+    TOKEN="$(printf '%s' "$TOKEN" | tr -d '[:space:]')"
+    rm -f "$WORK/token.age"
+
+    vault_fetch "$WORK/vault"
+    vault_open "$WORK/vault" "$master" || die "the master phrase does not open the vault key."
+    rm -rf "$WORK/vault"
+    master=""
+
+    info "Getting group '$g' from the vault ..."
+    mkdir -p "$WORK/group/aws" "$WORK/group/github"
+    while IFS=$'\t' read -r key rel; do
+        [[ -n "$rel" ]] || continue
+        case "$rel" in
+            env.conf|aws/config|aws/credentials|github/.gitconfig|github/.git-credentials|github/repos.conf)
+                vault_aws s3 cp "$(s3_url "$g" "$rel")" "$WORK/group/$rel" --only-show-errors || die "download of $rel failed."
+                n=$(( n + 1 )) ;;
+        esac
+    done < <(s3_list "$g" || true)
+    (( n > 0 )) || die "the vault has no group named '$g' (or the vault could not be read)."
+    V_KEY=""; V_SECRET=""
+
+    gp="$(conf_get phrase "$WORK/group/env.conf")"
+    [[ -n "$gp" ]] || die "group '$g' has no phrase in its env.conf; set it on central and push."
+    rm -f "$WORK/group/env.conf"
+    GROUP="$g"; GROUP_DIR="$WORK/group"
+
+    build_bundle "$GROUP_DIR" "$g" "$gp" 0
+    rm -f "$WORK/payload.tgz"
+    store_bundle "$BUNDLE_OUT" "$NAAT_HOME" ""
+    BUNDLE_SRC="$BUNDLE_FILE"
+    CFG[phrase]="$gp"; save_config
+    info "This machine now belongs to group '$g'. The group phrase is saved for by-hand use; the master phrase is not."
+
+    if verify_access; then
+        ( configure_aws auto 0; configure_github auto 0 ) \
+            || warn "AWS / GitHub setup did not complete. Retry with: $SELF configure aws ; $SELF configure github"
+    fi
+    info "Central does not know this server. To manage it from there later: naat host add NAME USER@ADDRESS --key FILE"
+}
+
+# ============================================================================
+# naat change-phrase : replace the master phrase (central)
+# Re-locks the two things the master phrase protects: the banyan token
+# (published in the naat repo) and the vault key (published in banyan).
+# ============================================================================
+cmd_change_phrase() {
+    local naat_dir="" banyan_dir="" new have_vault=0 vkey=""
+    while (( $# )); do
+        case "$1" in
+            --naat-repo)   (( $# >= 2 )) || usage_error "--naat-repo needs a directory."; naat_dir="$2"; shift 2 ;;
+            --banyan-repo) (( $# >= 2 )) || usage_error "--banyan-repo needs a directory."; banyan_dir="$2"; shift 2 ;;
+            *) usage_error "usage: naat change-phrase [--naat-repo DIR] [--banyan-repo DIR]" ;;
+        esac
+    done
+    require_phrase
+    find_bundle && ! is_central && die "this is a server of a group; the master phrase is changed on central."
+    make_work
+    get_token
+    if [[ -f "$NAAT_HOME/vault-key.age" ]] || { load_tree; grep -qxF "$VAULT_REPO_DIR/vault-key.age" "$WORK/tree.txt"; }; then
+        [[ -f "$NAAT_HOME/vault-key.age" && -f "$NAAT_HOME/vault.conf" ]] || vault_fetch "$NAAT_HOME"
+        vkey="$(age_decrypt "${CFG[phrase]}" "$NAAT_HOME/vault-key.age")" \
+            || die "the current phrase does not open the vault key on this machine. Run: naat vault configure"
+        have_vault=1
+    fi
+
+    if [[ -n "${NAAT_NEW_PHRASE:-}" ]]; then
+        new="$NAAT_NEW_PHRASE"
+    else
+        prompt_secret "Enter the NEW master phrase: "; new="$REPLY_SECRET"
+        [[ -n "$new" ]] || die "the phrase cannot be empty."
+        if [[ "$PROMPT_INTERACTIVE" == "1" ]]; then
+            prompt_secret "Repeat the new master phrase: "
+            [[ "$REPLY_SECRET" == "$new" ]] || die "the phrases do not match. Nothing was changed."
+        fi
+    fi
+    [[ -n "$new" ]] || die "the phrase cannot be empty."
+    [[ "$new" != "${CFG[phrase]}" ]] || die "that is the current phrase. Nothing was changed."
+    check_phrase_strength "$new"
+
+    printf '%s\n' "$TOKEN" | age_encrypt "$new" > "$WORK/new-token.age" || die "encryption failed."
+    [[ "$(age_decrypt "$new" "$WORK/new-token.age" | tr -d '[:space:]')" == "$TOKEN" ]] || die "self-check failed. Nothing was changed."
+    if (( have_vault )); then
+        printf '%s\n' "$vkey" | age_encrypt "$new" > "$WORK/new-vault-key.age" || die "encryption failed."
+    fi
+
+    install_token_file "$WORK/new-token.age"
+    if (( have_vault )); then ( umask 077; cat "$WORK/new-vault-key.age" > "$NAAT_HOME/vault-key.age" ); fi
+    CFG[phrase]="$new"; save_config
+    info "Master phrase changed on this machine."
+
+    [[ -n "$naat_dir" ]]   || naat_dir="$(git_clone_of "${CFG[naat_repo]}" || true)"
+    [[ -n "$banyan_dir" ]] || banyan_dir="$(git_clone_of "${CFG[tools_repo]}" || true)"
+    info ""
+    info "IMPORTANT: publish the re-locked files, otherwise other machines keep needing the OLD phrase:"
+    if [[ -n "$naat_dir" && -d "$naat_dir" ]]; then
+        mkdir -p "$naat_dir/credentials"
+        cat "$TOKEN_FILE" > "$naat_dir/$TOKEN_REPO_PATH"
+        info "  written: $naat_dir/$TOKEN_REPO_PATH   -> commit and push the ${CFG[naat_repo]} repository"
+    else
+        info "  ${CFG[naat_repo]} repository, file $TOKEN_REPO_PATH  (copy of $TOKEN_FILE; or re-run with --naat-repo DIR)"
+    fi
+    if (( have_vault )); then
+        if [[ -n "$banyan_dir" && -d "$banyan_dir" ]]; then
+            mkdir -p "$banyan_dir/$VAULT_REPO_DIR"
+            cat "$NAAT_HOME/vault-key.age" > "$banyan_dir/$VAULT_REPO_DIR/vault-key.age"
+            info "  written: $banyan_dir/$VAULT_REPO_DIR/vault-key.age   -> commit and push the ${CFG[tools_repo]} repository"
+        else
+            info "  ${CFG[tools_repo]} repository, file $VAULT_REPO_DIR/vault-key.age  (copy of $NAAT_HOME/vault-key.age; or re-run with --banyan-repo DIR)"
+        fi
+    fi
+}
+
+# ============================================================================
+# naat purge : leave nothing of naat inside this machine.
+# Acts only here; central's list of servers and its SSH access are untouched.
+# ============================================================================
+# purge_plan HOME NAAT_DIR KEEP_CREDENTIALS -> lines "KIND<TAB>VALUE"
+#   rm      a file naat installed (still as naat left it) or naat's own data
+#   ask     a credential file naat did not install, or changed by hand since
+#   gitkey  a ~/.gitconfig setting naat added
+purge_plan() {
+    local home="$1" ndir="$2" keep="$3" rec="$2/installed" p md kind val f
+    if [[ "$keep" != "1" ]]; then
+        for p in "$home/.aws/config" "$home/.aws/credentials" "$home/.git-credentials"; do
+            [[ -f "$p" ]] || continue
+            md=""
+            if [[ -f "$rec" ]]; then md="$(awk -F'\t' -v v="$p" '$1 == "file" && $3 == v { print $2 }' "$rec" | tail -n 1)"; fi
+            if [[ -n "$md" && "$md" == "$(md5sum < "$p" | cut -d' ' -f1)" ]]; then printf 'rm\t%s\n' "$p"
+            else printf 'ask\t%s\n' "$p"; fi
+        done
+        if [[ -f "$rec" ]]; then
+            while IFS=$'\t' read -r kind md val; do
+                case "$kind" in
+                    bak) if [[ -f "$val" ]]; then printf 'rm\t%s\n' "$val"; fi ;;
+                    gitkey) printf 'gitkey\t%s\n' "$val" ;;
+                    file)
+                        if [[ "$val" == "$home/.gitconfig" && -f "$val" && "$md" == "$(md5sum < "$val" | cut -d' ' -f1)" ]]; then
+                            printf 'rm\t%s\n' "$val"
+                        fi ;;
+                esac
+            done < "$rec"
+        fi
+        # copies made by naat versions that kept no record
+        for f in "$home"/.aws/config.bak-* "$home"/.aws/credentials.bak-* "$home"/.git-credentials.bak-*; do
+            if [[ -f "$f" ]] && ! { [[ -f "$rec" ]] && grep -qF "$f" "$rec"; }; then printf 'rm\t%s\n' "$f"; fi
+        done
+    fi
+    if [[ -d "$ndir" ]]; then printf 'rm\t%s\n' "$ndir"; fi
+}
+
+# purge_apply HOME PLAN_FILE WITH_ASK : carries a plan out
+purge_apply() {
+    local home="$1" plan="$2" with_ask="$3" kind val
+    while IFS=$'\t' read -r kind val; do
+        case "$kind" in
+            gitkey)
+                if [[ -f "$home/.gitconfig" ]] && command -v git >/dev/null 2>&1; then
+                    git config --file "$home/.gitconfig" --unset-all "$val" 2>/dev/null || true
+                fi ;;
+            ask) if [[ "$with_ask" == "1" ]]; then rm -f "$val"; fi ;;
+        esac
+    done < "$plan"
+    while IFS=$'\t' read -r kind val; do
+        if [[ "$kind" == "rm" ]]; then rm -rf "$val"; fi
+    done < "$plan"
+    rmdir "$home/.aws" 2>/dev/null || true
+    if [[ -f "$home/.gitconfig" && ! -s "$home/.gitconfig" ]]; then rm -f "$home/.gitconfig"; fi
+}
+
+program_files() {   # the installed naat program (nothing when run from a source checkout)
+    local self dir
+    self="$(readlink -f "${BASH_SOURCE[0]}")"; dir="$(dirname "$self")"
+    [[ "${self##*/}" == "naat" && "${dir##*/}" == "bin" && -d "$dir/../lib/naat" && ! -d "$dir/../vendor" ]] || return 0
+    printf '%s\n' "$self" "$(cd "$dir/../lib/naat" && pwd)"
+}
+
+cmd_purge() {
+    local keep=0 yes=0 allcred=0 central_ok=0 internal="" a
+    for a in "$@"; do
+        case "$a" in
+            --keep-credentials) keep=1 ;;
+            --yes|-y)           yes=1 ;;
+            --all-credentials)  allcred=1 ;;
+            --this-is-central)  central_ok=1 ;;
+            --root-plan|--root-apply) internal="$a" ;;
+            *) usage_error "usage: naat purge [--keep-credentials] [--yes] [--all-credentials]" ;;
+        esac
+    done
+    local uid; uid="$(id -u)"
+    local self; self="$(readlink -f "${BASH_SOURCE[0]}")"
+
+    # internal calls: the root half, run through sudo by the normal user
+    if [[ -n "$internal" ]]; then
+        [[ "$uid" == "0" ]] || die "internal option."
+        make_work_tmp
+        purge_plan "$HOME" "$HOME/.naat" "$keep" > "$PURGE_TMP/root.plan"
+        if [[ "$internal" == "--root-plan" ]]; then
+            cat "$PURGE_TMP/root.plan"; program_files | sed 's/^/prog\t/'
+        else
+            purge_apply "$HOME" "$PURGE_TMP/root.plan" "$allcred"
+            while IFS= read -r a; do [[ -n "$a" ]] && rm -rf "$a"; done < <(program_files)
+        fi
+        rm -rf "$PURGE_TMP"
+        return 0
+    fi
+
+    if is_central && (( ! central_ok )); then
+        die "this machine holds groups: it is a central, and purge would delete them and the master phrase.
+       Purge is meant for servers:  naat --host NAME purge
+       (to really wipe this machine: naat purge --this-is-central)"
+    fi
+
+    make_work_tmp
+    local -a homes=() labels=()
+    local uhome="" use_sudo=0
+    if [[ "$uid" == "0" ]]; then
+        homes+=("$HOME"); labels+=("root")
+        if [[ -n "$SUDO_FROM" ]]; then
+            uhome="$(getent passwd "$SUDO_FROM" 2>/dev/null | cut -d: -f6)" || true
+            if [[ -n "$uhome" && -d "$uhome" && "$uhome" != "$HOME" ]]; then homes+=("$uhome"); labels+=("$SUDO_FROM"); fi
+        fi
+    else
+        homes+=("$HOME"); labels+=("$(id -un)")
+        if command -v sudo >/dev/null 2>&1 && { sudo -n true 2>/dev/null || [[ -t 0 ]]; }; then use_sudo=1; fi
+    fi
+
+    local i n_rm=0 n_ask=0 n_prog=0
+    local -a rflags=()
+    (( keep )) && rflags+=(--keep-credentials)
+    for i in "${!homes[@]}"; do
+        if [[ "$uid" != "0" ]]; then purge_plan "${homes[$i]}" "$NAAT_HOME" "$keep" > "$PURGE_TMP/plan.$i"
+        else purge_plan "${homes[$i]}" "${homes[$i]}/.naat" "$keep" > "$PURGE_TMP/plan.$i"; fi
+    done
+    : > "$PURGE_TMP/root.plan"; : > "$PURGE_TMP/prog"
+    if (( use_sudo )); then
+        sudo "$self" purge --root-plan "${rflags[@]}" 2>/dev/null | cat > "$PURGE_TMP/sudo.out" || true
+        grep -v '^prog' "$PURGE_TMP/sudo.out" > "$PURGE_TMP/root.plan" || true
+        sed -n 's/^prog\t//p' "$PURGE_TMP/sudo.out" > "$PURGE_TMP/prog"
+    elif [[ "$uid" == "0" ]]; then
+        program_files > "$PURGE_TMP/prog"
+    else
+        program_files > "$PURGE_TMP/prog.nosudo"
+    fi
+
+    info "naat purge on $(hostname): this removes what naat put on this machine."
+    for i in "${!homes[@]}"; do
+        if [[ -s "$PURGE_TMP/plan.$i" ]]; then
+            info "  account ${labels[$i]}:"
+            awk -F'\t' '$1 == "rm" { print "    remove  " $2 } $1 == "gitkey" { print "    unset   git setting " $2 }' "$PURGE_TMP/plan.$i" >&2
+        fi
+    done
+    if [[ -s "$PURGE_TMP/root.plan" ]]; then
+        info "  account root:"
+        awk -F'\t' '$1 == "rm" { print "    remove  " $2 } $1 == "gitkey" { print "    unset   git setting " $2 }' "$PURGE_TMP/root.plan" >&2
+    fi
+    if [[ -s "$PURGE_TMP/prog" ]]; then
+        info "  the naat program:"; sed 's/^/    remove  /' "$PURGE_TMP/prog" >&2
+    fi
+    n_rm="$(cat "$PURGE_TMP"/plan.* "$PURGE_TMP/root.plan" | grep -c $'^\(rm\|gitkey\)\t' || true)"
+    n_ask="$(cat "$PURGE_TMP"/plan.* "$PURGE_TMP/root.plan" | grep -c $'^ask\t' || true)"
+    n_prog="$(grep -c . "$PURGE_TMP/prog" || true)"
+    if [[ "$n_rm" == "0" && "$n_ask" == "0" && "$n_prog" == "0" ]]; then
+        info "  nothing of naat was found here."
+        rm -rf "$PURGE_TMP"
+        return 0
+    fi
+    if (( ! keep )); then
+        info "Anything on this machine that uses these credentials (scheduled S3 backups, git pull ...) stops"
+        info "working until the server is set up again. Use --keep-credentials to leave them."
+    else
+        info "(--keep-credentials: the AWS keys and the git login stay.)"
+    fi
+    info "Not touched: other software, code folders, and central's access to this machine."
+
+    local rc=0
+    if (( ! yes )); then
+        ask_yes_no "Proceed?" || rc=$?
+        (( rc != 2 )) || { rm -rf "$PURGE_TMP"; die "nobody to ask. Nothing was removed. (add --yes to proceed without a question)"; }
+        (( rc == 0 )) || { rm -rf "$PURGE_TMP"; info "Nothing was removed."; return 0; }
+    fi
+
+    local with_ask="$allcred"
+    if [[ "$n_ask" != "0" && "$allcred" == "0" ]]; then
+        info "These credential files were NOT installed by naat (or were changed by hand afterwards):"
+        cat "$PURGE_TMP"/plan.* "$PURGE_TMP/root.plan" | sed -n 's/^ask\t/    /p' >&2
+        rc=0
+        if (( yes )); then rc=1; else ask_yes_no "Remove them too?" || rc=$?; fi
+        if (( rc == 0 )); then with_ask=1; else info "They were left in place. (--all-credentials removes them without asking)"; fi
+    fi
+
+    if (( use_sudo )); then
+        [[ "$with_ask" == "1" ]] && rflags+=(--all-credentials)
+        sudo "$self" purge --root-apply "${rflags[@]}" \
+            || warn "the root account and the program could not be cleaned (sudo failed)."
+    fi
+    for i in "${!homes[@]}"; do purge_apply "${homes[$i]}" "$PURGE_TMP/plan.$i" "$with_ask"; done
+    if [[ "$uid" == "0" ]]; then
+        while IFS= read -r a; do [[ -n "$a" ]] && rm -rf "$a"; done < "$PURGE_TMP/prog"
+    elif (( ! use_sudo )); then
+        warn "sudo is not available without a password here: the root account was not cleaned"
+        if [[ -s "$PURGE_TMP/prog.nosudo" ]]; then warn "and the naat program was left installed ($(head -n 1 "$PURGE_TMP/prog.nosudo"))."; fi
+        warn "Run it again as:  $SELF_SUDO purge"
+    fi
+    rm -rf "$PURGE_TMP"
+    WORK=""
+    info "Purge done."
+}
+
+PURGE_TMP=""
+make_work_tmp() {   # scratch space outside ~/.naat (which purge deletes)
+    PURGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/naat-purge-XXXXXX")" || die "could not create a temporary folder."
+}
+
+# ============================================================================
+# groups (environments) on central:  naat env ...
+# A group is a folder ~/.naat/envs/NAME with the same layout as in S3:
+#   env.conf  hosts.conf  keys/*.pem  aws/{config,credentials}
+#   github/{.gitconfig,.git-credentials,repos.conf}
+# ============================================================================
+env_target() {   # env_target [NAME] -> GROUP (given name, or the active group)
+    if [[ -n "${1:-}" ]]; then
+        valid_name "$1" || usage_error "invalid group name '$1' (letters, digits, '.', '_', '-')."
+        [[ -f "$ENVS_DIR/$1/env.conf" ]] || die "group '$1' does not exist on this machine. See: naat env list"
+        GROUP="$1"
+    else
+        resolve_env
+    fi
+}
+
+# hosts_lines DIR -> "name|target|port|key" for every server line of DIR/hosts.conf
+hosts_lines() {
+    [[ -f "$1/hosts.conf" ]] || return 0
+    local line n t p k
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="$(trim "${line%$'\r'}")"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        IFS='|' read -r n t p k <<< "$line"
+        printf '%s|%s|%s|%s\n' "$(trim "$n")" "$(trim "${t:-}")" "$(trim "${p:-}")" "$(trim "${k:-}")"
+    done < "$1/hosts.conf"
+}
+
+host_group() {   # host_group NAME -> prints the group that has a server with that name
+    local d g
+    for d in "$ENVS_DIR"/*/; do
+        [[ -f "${d}env.conf" ]] || continue
+        g="${d%/}"; g="${g##*/}"
+        if hosts_lines "${d%/}" | awk -F'|' -v n="$1" '$1 == n { f = 1 } END { exit !f }'; then
+            printf '%s' "$g"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_sample() {   # write_sample FILE  (content on stdin, private)
+    ( umask 077; cat > "$1" )
+}
+
+env_new() {
+    local name="" import=0 gp d
+    while (( $# )); do
+        case "$1" in
+            --import-current) import=1; shift ;;
+            -*) usage_error "unknown option: $1" ;;
+            *)  [[ -z "$name" ]] || usage_error "only one group name expected."; name="$1"; shift ;;
+        esac
+    done
+    [[ -n "$name" ]] || usage_error "usage: naat env new NAME [--import-current]"
+    valid_name "$name" || usage_error "group names use letters, digits, '.', '_' and '-' only."
+    d="$ENVS_DIR/$name"
+    [[ ! -e "$d" ]] || die "group '$name' already exists: $d"
+
+    if [[ -n "${NAAT_GROUP_PHRASE:-}" ]]; then
+        gp="$NAAT_GROUP_PHRASE"
+    else
+        prompt_secret "Enter the phrase for group '$name': "
+        gp="$REPLY_SECRET"
+        [[ -n "$gp" ]] || die "the group phrase cannot be empty."
+        if [[ "$PROMPT_INTERACTIVE" == "1" ]]; then
+            prompt_secret "Repeat the phrase: "
+            [[ "$REPLY_SECRET" == "$gp" ]] || die "the phrases do not match. Nothing was created."
+        fi
+    fi
+    [[ -n "$gp" ]] || die "the group phrase cannot be empty."
+    if [[ -n "${CFG[phrase]}" && "$gp" == "${CFG[phrase]}" ]]; then
+        die "the group phrase must be different from the master phrase. Nothing was created."
+    fi
+    (( ${#gp} >= 12 )) || warn "that group phrase is short (${#gp} characters)."
+
+    mkdir -p "$NAAT_HOME" "$ENVS_DIR"
+    chmod 700 "$NAAT_HOME" "$ENVS_DIR"
+    ( umask 077; mkdir -p "$d/keys" "$d/aws" "$d/github" )
+
+    write_sample "$d/env.conf" <<EOF
+# naat group settings. Stored in S3 together with the rest of the group.
+name        = $name
+description =
+# The group phrase: what you type in "naat configure" when you work by hand
+# on a server of this group.
+phrase      = $gp
+EOF
+    write_sample "$d/hosts.conf" <<'EOF'
+# The servers of this group, one per line:
+#
+#   name | user@address | port | key
+#
+#   name     how you call it:  naat --host NAME ...   (unique across all groups)
+#   port     optional, 22 when empty
+#   key      file name of the SSH key inside the keys/ folder of this group
+#
+# Example (remove the leading "#"):
+#web1 | ubuntu@10.0.0.5 | 22 | web1.pem
+#
+# "naat host add NAME USER@ADDRESS --key FILE" writes these lines for you and
+# copies the key into keys/.
+EOF
+    write_sample "$d/aws/config" <<'EOF'
+# Becomes ~/.aws/config on the servers of this group.
+# Remove the leading "#" on the lines you need:
+#[default]
+#region = us-east-2
+#output = json
+EOF
+    write_sample "$d/aws/credentials" <<'EOF'
+# Becomes ~/.aws/credentials on the servers of this group.
+# Remove the leading "#" and put the real keys:
+#[default]
+#aws_access_key_id = AKIAXXXXXXXXXXXXXXXX
+#aws_secret_access_key = xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+EOF
+    write_sample "$d/github/.gitconfig" <<'EOF'
+# Merged, setting by setting, into ~/.gitconfig on the servers of this group.
+# "helper = store" is what makes git use the login in .git-credentials.
+[core]
+	autocrlf = input
+[credential]
+	helper = store
+EOF
+    write_sample "$d/github/.git-credentials" <<'EOF'
+# Becomes ~/.git-credentials on the servers of this group: one login per line.
+# Remove the leading "#" and put the real user and token:
+#https://USER:TOKEN@github.com
+EOF
+    write_sample "$d/github/repos.conf" <<'EOF'
+# Code folders that "naat configure github" prepares on the servers of this
+# group, one per line:
+#
+#   /absolute/folder | remote url | branch (optional)
+#
+# A folder that does not exist is cloned; an existing one gets "git init" if
+# needed, the remote "origin", and is registered as git safe.directory.
+# Do not put a token in the url: the login comes from .git-credentials.
+#
+# Example (remove the leading "#"):
+#/odoo/odoo16_external | https://github.com/ORG/REPO.git | main
+EOF
+    info "Group '$name' created: $d"
+
+    if (( import )); then env_import_current "$name"; fi
+
+    if [[ -z "$(active_env)" ]]; then
+        printf '%s\n' "$name" > "$CURRENT_ENV_FILE"
+        info "'$name' is now the active group."
+    fi
+    info ""
+    info "Next steps:"
+    info "  1. Fill in the files (samples are inside):  $d"
+    info "  2. Add its servers:    naat --env $name host add NAME USER@ADDRESS --key FILE"
+    info "  3. Check it:           naat env check $name"
+    info "  4. Save it to S3:      naat env push $name"
+    if (( ! import )) && [[ -f "$HOSTS_FILE" ]]; then
+        info ""
+        info "Note: this machine has a host list from an earlier naat version. To bring it and the"
+        info "credentials currently stored in ${CFG[tools_repo]} into a group, create the group with --import-current."
+    fi
+}
+
+# Brings into a group what naat 0.7 used: the credentials stored in banyan
+# (credentials/.aws, credentials/github) and the global host list.
+env_import_current() {
+    local name="$1" d="$ENVS_DIR/$1" pair src dst n=0 hn ht hp hk kn
+    info "Importing the current setup into group '$name' ..."
+    if [[ -n "${CFG[phrase]}" ]]; then
+        load_tree
+        for pair in "$LEGACY_AWS_DIR/config:aws/config" "$LEGACY_AWS_DIR/credentials:aws/credentials" \
+                    "$LEGACY_GITHUB_DIR/.gitconfig:github/.gitconfig" "$LEGACY_GITHUB_DIR/.git-credentials:github/.git-credentials" \
+                    "$LEGACY_GITHUB_DIR/$REPOS_CONF:github/$REPOS_CONF"; do
+            src="${pair%%:*}"; dst="${pair#*:}"
+            if grep -qxF "$src" "$WORK/tree.txt"; then
+                download_file "$src" "$d/$dst"
+                sed -i 's/\r$//' "$d/$dst"
+                chmod 600 "$d/$dst"
+                info "  ${CFG[tools_repo]}:$src -> $dst"
+                n=$(( n + 1 ))
+            fi
+        done
+    else
+        warn "no master phrase configured: the credentials stored in ${CFG[tools_repo]} were not imported."
+    fi
+    if [[ -f "$HOSTS_FILE" ]]; then
+        while IFS='|' read -r hn ht hp hk || [[ -n "$hn" ]]; do
+            [[ -z "$hn" || "$hn" == \#* ]] && continue
+            hk="${hk%$'\r'}"; kn=""
+            if [[ -n "$hk" ]]; then
+                if [[ -f "$hk" ]]; then
+                    kn="${hk##*/}"
+                    ( umask 077; cat "$hk" > "$d/keys/$kn" )
+                else
+                    warn "key of '$hn' not found ($hk); add it later to $d/keys/"
+                fi
+            fi
+            printf '%s | %s | %s | %s\n' "$hn" "$ht" "$hp" "$kn" >> "$d/hosts.conf"
+            info "  server $hn ($ht)"
+            n=$(( n + 1 ))
+        done < "$HOSTS_FILE"
+    fi
+    (( n )) || info "  nothing found to import."
+}
+
+env_list() {
+    local d g act n desc any=0
+    act="$(active_env)"
+    for d in "$ENVS_DIR"/*/; do
+        [[ -f "${d}env.conf" ]] || continue
+        g="${d%/}"; g="${g##*/}"
+        n="$(hosts_lines "${d%/}" | wc -l)"
+        desc="$(conf_get description "${d}env.conf")"
+        printf '%s %-22s %2d server(s)  %s\n' "$([[ "$g" == "$act" ]] && echo '*' || echo ' ')" "$g" "$n" "$desc"
+        any=1
+    done
+    if (( any )); then
+        if [[ -n "$act" ]]; then info "(* = active group$([[ -n "${OPT_ENV:-${NAAT_ENV:-}}" ]] && echo ', chosen by --env / NAAT_ENV'))"
+        else info "(no active group; choose one: naat env use NAME)"; fi
+    else
+        info "No groups on this machine yet."
+        info "Create one: naat env new NAME      or get them from S3: naat env pull --all"
+    fi
+}
+
+env_use() {
+    (( $# == 1 )) || usage_error "usage: naat env use NAME"
+    valid_name "$1" || usage_error "invalid group name '$1'."
+    [[ -f "$ENVS_DIR/$1/env.conf" ]] || die "group '$1' does not exist on this machine. See: naat env list"
+    mkdir -p "$NAAT_HOME"
+    printf '%s\n' "$1" > "$CURRENT_ENV_FILE"
+    info "Active group: $1"
+    if [[ -n "${NAAT_ENV:-}" && "$NAAT_ENV" != "$1" ]]; then
+        warn "this terminal has NAAT_ENV=$NAAT_ENV, which takes priority here."
+    fi
+}
+
+cred_state() {   # cred_state FILE -> "present", "sample only (not filled in)" or "missing"
+    if has_content "$1"; then printf 'present'
+    elif [[ -f "$1" ]]; then printf 'sample only (not filled in)'
+    else printf 'missing'; fi
+}
+
+env_show() {
+    env_target "${1:-}"
+    local d="$ENVS_DIR/$GROUP" n t p k h ph
+    ph="$(conf_get phrase "$d/env.conf")"
+    printf '%-14s %s%s\n' "group" "$GROUP" "$([[ "$GROUP" == "$(active_env)" ]] && echo '  (active)')"
+    printf '%-14s %s\n' "folder" "$d"
+    printf '%-14s %s\n' "description" "$(conf_get description "$d/env.conf")"
+    printf '%-14s %s\n' "group phrase" "$([[ -n "$ph" ]] && echo "set (${#ph} characters)" || echo 'MISSING')"
+    h="$(cred_state "$d/aws/credentials")"
+    [[ "$h" == present ]] && h="present  (key $(aws_key_hint "$d/aws/credentials"))"
+    printf '%-14s %s\n' "aws keys" "$h"
+    printf '%-14s %s\n' "aws config" "$(cred_state "$d/aws/config")"
+    h="$(cred_state "$d/github/.git-credentials")"
+    [[ "$h" == present ]] && h="present  ($(git_cred_hint "$d/github/.git-credentials"))"
+    printf '%-14s %s\n' "git login" "$h"
+    printf '%-14s %s\n' "git config" "$(cred_state "$d/github/.gitconfig")"
+    printf '%-14s %s\n' "code folders" "$(cred_state "$d/github/$REPOS_CONF")"
+    echo "servers:"
+    if [[ -z "$(hosts_lines "$d")" ]]; then
+        echo "  (none yet - naat host add NAME USER@ADDRESS --key FILE)"
+    else
+        while IFS='|' read -r n t p k; do
+            printf '  %-16s %-30s %s%s\n' "$n" "$t" "${p:+port $p  }" \
+                "$(if [[ -z "$k" ]]; then echo 'no key'; elif [[ -f "$d/keys/$k" ]]; then echo "key $k"; else echo "key $k (MISSING in keys/)"; fi)"
+        done < <(hosts_lines "$d")
+    fi
+}
+
+# env_check_group NAME -> prints findings, returns 1 when something must be fixed
+env_check_group() {
+    local g="$1" d="$ENVS_DIR/$1" bad=0 notes=0 n t p k f other seen=""
+    problem() { printf '  PROBLEM  %s\n' "$*"; bad=$(( bad + 1 )); }
+    note()    { printf '  note     %s\n' "$*"; notes=$(( notes + 1 )); }
+
+    [[ "$(conf_get name "$d/env.conf")" == "$g" ]] || problem "env.conf: 'name' should be '$g' (the folder name)."
+    [[ -n "$(conf_get phrase "$d/env.conf")" ]] || problem "env.conf: the group phrase is missing (phrase = ...)."
+    if [[ -n "${CFG[phrase]}" && "$(conf_get phrase "$d/env.conf")" == "${CFG[phrase]}" ]]; then
+        problem "env.conf: the group phrase is the same as the master phrase."
+    fi
+
+    while IFS='|' read -r n t p k; do
+        valid_name "$n" || { problem "hosts.conf: invalid server name '$n'."; continue; }
+        [[ " $seen " != *" $n "* ]] || problem "hosts.conf: server '$n' is listed twice."
+        seen+=" $n"
+        [[ "$t" == *@* ]] || problem "hosts.conf: '$n' needs user@address (found '$t')."
+        [[ -z "$p" || "$p" =~ ^[0-9]+$ ]] || problem "hosts.conf: '$n' has a port that is not a number ('$p')."
+        if [[ -z "$k" ]]; then
+            note "hosts.conf: '$n' has no key; ssh will use your default keys."
+        elif [[ "$k" == */* ]]; then
+            problem "hosts.conf: key of '$n' must be a file name inside keys/, not a path ('$k')."
+        elif [[ ! -f "$d/keys/$k" ]]; then
+            problem "hosts.conf: key '$k' of '$n' is not in keys/."
+        elif [[ -n "$(find "$d/keys/$k" -perm /077 2>/dev/null)" ]]; then
+            problem "keys/$k is readable by other users; ssh will refuse it (chmod 600 $d/keys/$k)."
+        fi
+        other="$(host_group "$n" || true)"
+        if [[ -n "$other" && "$other" != "$g" ]]; then
+            problem "server name '$n' is also used in group '$other'; names must be unique across groups."
+        fi
+    done < <(hosts_lines "$d")
+    [[ -n "$seen" ]] || note "no servers yet (hosts.conf)."
+
+    for f in "$d"/keys/*; do
+        [[ -f "$f" ]] || continue
+        hosts_lines "$d" | awk -F'|' -v k="${f##*/}" '$4 == k { f = 1 } END { exit !f }' \
+            || note "keys/${f##*/} is not used by any server."
+    done
+
+    if has_content "$d/aws/credentials"; then
+        grep -q '^[[:space:]]*aws_access_key_id[[:space:]]*=' "$d/aws/credentials" || problem "aws/credentials has no aws_access_key_id."
+        grep -q '^[[:space:]]*aws_secret_access_key[[:space:]]*=' "$d/aws/credentials" || problem "aws/credentials has no aws_secret_access_key."
+        grep -q 'AKIAXXXXXXXX\|xxxxxxxxxxxxxxxx' "$d/aws/credentials" && problem "aws/credentials still holds the sample values."
+    else
+        note "aws/credentials: $(cred_state "$d/aws/credentials") - no AWS keys will be installed."
+    fi
+    if has_content "$d/github/.git-credentials"; then
+        if grep -vE '^[[:space:]]*(#.*)?$' "$d/github/.git-credentials" | grep -qvE '^https?://[^:@/[:space:]]+:[^@[:space:]]+@[^/[:space:]]+'; then
+            problem "github/.git-credentials: lines must look like https://USER:TOKEN@github.com"
+        fi
+        grep -q 'USER:TOKEN@' "$d/github/.git-credentials" && problem "github/.git-credentials still holds the sample value."
+        has_content "$d/github/.gitconfig" || note "github/.gitconfig is empty: without 'credential.helper = store' git will not use the login."
+    else
+        note "github/.git-credentials: $(cred_state "$d/github/.git-credentials") - no git login will be installed."
+    fi
+    if has_content "$d/github/$REPOS_CONF"; then
+        while IFS= read -r f; do
+            f="$(trim "$f")"
+            [[ -z "$f" || "$f" == \#* ]] && continue
+            [[ "$f" == /*\|* ]] || problem "github/$REPOS_CONF: expected '/folder | url | branch', found: $f"
+        done < "$d/github/$REPOS_CONF"
+    fi
+
+    unset -f problem note
+    if (( bad )); then
+        printf '%s: %d problem(s) to fix.\n' "$g" "$bad"
+        return 1
+    fi
+    printf '%s: OK%s\n' "$g" "$( (( notes )) && echo " ($notes note(s) above)")"
+}
+
+env_check() {
+    env_target "${1:-}"
+    env_check_group "$GROUP"
+}
+
+env_remove() {
+    sync_opts "$@"
+    (( ${#ARGS[@]} == 1 )) || usage_error "usage: naat env remove NAME [--yes]"
+    env_target "${ARGS[0]}"
+    local d="$ENVS_DIR/$GROUP" rc=0
+    info "Group '$GROUP' ($d): $(hosts_lines "$d" | wc -l) server(s), $(find "$d" -type f | wc -l) file(s)."
+    (( SYNC_YES )) || ask_yes_no "Remove group '$GROUP' from THIS machine?" || rc=$?
+    (( rc != 2 )) || die "nobody to ask; nothing was removed."
+    (( rc == 0 )) || { info "Nothing was removed."; return 0; }
+    rm -rf "${d:?}" "$SYNC_DIR/${GROUP:?}" "$CACHE_DIR/$GROUP.bundle.age" "$CACHE_DIR/$GROUP.bundle.age.hash"
+    if [[ -f "$CURRENT_ENV_FILE" && "$(head -n 1 "$CURRENT_ENV_FILE")" == "$GROUP" ]]; then rm -f "$CURRENT_ENV_FILE"; fi
+    info "Group '$GROUP' removed from this machine."
+    info "It was NOT removed from S3. To remove it there too:  naat env remove-remote $GROUP"
+}
+
+cmd_env() {
+    local sub="${1:-list}"
+    (( $# )) && shift
+    case "$sub" in
+        new)            env_new "$@" ;;
+        list|ls)        env_list ;;
+        use)            env_use "$@" ;;
+        show)           env_show "$@" ;;
+        check)          env_check "$@" ;;
+        status)         env_status "$@" ;;
+        push)           env_push "$@" ;;
+        pull)           env_pull "$@" ;;
+        remove|rm)      env_remove "$@" ;;
+        remove-remote)  env_remove_remote "$@" ;;
+        *) usage_error "unknown 'env' sub-command: $sub (new, list, use, show, check, status, push, pull, remove)" ;;
+    esac
+}
+
+# ============================================================================
+# vault: the S3 bucket that keeps every group (central only)
+# banyan holds   vault/vault.conf      bucket, region, prefix
+#                vault/vault-key.age   the bucket's AWS key, locked with the
+#                                      master phrase
+# ============================================================================
+V_BUCKET=""; V_REGION=""; V_PREFIX=""; V_KEY=""; V_SECRET=""
+
+need_aws() {
+    command -v "${NAAT_AWS:-aws}" >/dev/null 2>&1 && return 0
+    die "the AWS CLI (the 'aws' command) is required for this and is not installed.
+       Ubuntu:  sudo snap install aws-cli --classic
+       Other:   https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+}
+
+# Runs the AWS CLI with the vault key only: your own ~/.aws is neither read
+# nor changed, and the key never appears in a command line.
+vault_aws() {
+    (
+        unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN
+        export AWS_ACCESS_KEY_ID="$V_KEY" AWS_SECRET_ACCESS_KEY="$V_SECRET" AWS_DEFAULT_REGION="$V_REGION"
+        export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_PAGER=""
+        if [[ -n "${NAAT_S3_ENDPOINT:-}" ]]; then
+            exec "${NAAT_AWS:-aws}" --endpoint-url "$NAAT_S3_ENDPOINT" "$@"
+        fi
+        exec "${NAAT_AWS:-aws}" "$@"
+    )
+}
+
+# vault_open DIR PHRASE -> V_* from DIR/vault.conf and DIR/vault-key.age (1 = phrase does not open it)
+vault_open() {
+    local dir="$1" out
+    V_BUCKET="$(conf_get bucket "$dir/vault.conf")"
+    V_REGION="$(conf_get region "$dir/vault.conf")"
+    V_PREFIX="$(conf_get prefix "$dir/vault.conf")"
+    [[ -n "$V_PREFIX" ]] || V_PREFIX="envs"
+    [[ -n "$V_BUCKET" && -n "$V_REGION" ]] || die "vault.conf is incomplete (it needs: bucket = ..., region = ...)."
+    out="$(age_decrypt "$2" "$dir/vault-key.age")" || return 1
+    V_KEY="$(sed -n 's/^aws_access_key_id=//p' <<< "$out" | head -n 1 | tr -d '[:space:]')"
+    V_SECRET="$(sed -n 's/^aws_secret_access_key=//p' <<< "$out" | head -n 1 | tr -d '[:space:]')"
+    [[ -n "$V_KEY" && -n "$V_SECRET" ]] || die "the vault key file is empty or malformed."
+}
+
+vault_fetch() {   # vault_fetch DIR : vault.conf + vault-key.age from banyan into DIR
+    load_tree
+    if ! grep -qxF "$VAULT_REPO_DIR/vault.conf" "$WORK/tree.txt" || ! grep -qxF "$VAULT_REPO_DIR/vault-key.age" "$WORK/tree.txt"; then
+        die "the vault is not set up yet: ${CFG[owner]}/${CFG[tools_repo]} ($REF) has no $VAULT_REPO_DIR/vault.conf and $VAULT_REPO_DIR/vault-key.age.
+       Create them with: naat vault set-key   (then commit and push ${CFG[tools_repo]})"
+    fi
+    mkdir -p "$1"
+    download_file "$VAULT_REPO_DIR/vault.conf" "$1/vault.conf"
+    download_file "$VAULT_REPO_DIR/vault-key.age" "$1/vault-key.age"
+    chmod 600 "$1/vault.conf" "$1/vault-key.age"
+}
+
+vault_load() {   # central: V_* ready for use
+    [[ -n "$V_KEY" ]] && return 0
+    require_phrase
+    need_aws
+    if [[ ! -f "$NAAT_HOME/vault.conf" || ! -f "$NAAT_HOME/vault-key.age" ]]; then
+        vault_fetch "$NAAT_HOME"
+    fi
+    if ! vault_open "$NAAT_HOME" "${CFG[phrase]}"; then
+        # the local copy may be older than a phrase or key change: fetch it again
+        vault_fetch "$NAAT_HOME"
+        vault_open "$NAAT_HOME" "${CFG[phrase]}" \
+            || die "the master phrase of this machine does not open the vault key stored in ${CFG[tools_repo]}."
+    fi
+}
+
+prompt_line() {   # prompt_line "Prompt: " -> $REPLY_LINE (visible input)
+    REPLY_LINE=""
+    if [[ -t 0 ]]; then
+        IFS= read -r -p "$1" REPLY_LINE || true
+    elif [[ -r /dev/tty && -w /dev/tty ]] && { : < /dev/tty; } 2>/dev/null; then
+        IFS= read -r -p "$1" REPLY_LINE < /dev/tty || true
+    else
+        IFS= read -r REPLY_LINE || true
+    fi
+    REPLY_LINE="$(trim "${REPLY_LINE%$'\r'}")"
+}
+
+# git_clone_of NAME -> prints the top folder when the current folder is inside a clone of repo NAME
+git_clone_of() {
+    command -v git >/dev/null 2>&1 || return 1
+    local top url
+    top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 1
+    url="$(git -C "$top" config --get remote.origin.url 2>/dev/null)" || return 1
+    url="${url%.git}"
+    [[ "${url##*/}" == "$1" ]] || return 1
+    printf '%s' "$top"
+}
+
+vault_set_key() {
+    local repo_dir="" verify=1 bucket="" region="" kid ksec
+    while (( $# )); do
+        case "$1" in
+            --repo)      (( $# >= 2 )) || usage_error "--repo needs a directory."; repo_dir="$2"; shift 2 ;;
+            --bucket)    (( $# >= 2 )) || usage_error "--bucket needs a name."; bucket="$2"; shift 2 ;;
+            --region)    (( $# >= 2 )) || usage_error "--region needs a value."; region="$2"; shift 2 ;;
+            --no-verify) verify=0; shift ;;
+            *)           usage_error "usage: naat vault set-key [--bucket NAME] [--region REGION] [--repo DIR] [--no-verify]" ;;
+        esac
+    done
+    require_phrase
+    find_bundle && ! is_central && die "this is a server of a group; the vault key is managed on central."
+    get_token      # proves that the phrase of this machine is the master phrase
+    [[ -n "$bucket" ]] || bucket="$(conf_get bucket "$NAAT_HOME/vault.conf")"
+    [[ -n "$region" ]] || region="$(conf_get region "$NAAT_HOME/vault.conf")"
+    [[ -n "$bucket" ]] || bucket="naat-vault"
+    [[ -n "$region" ]] || region="us-east-2"
+    [[ "$bucket" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "'$bucket' is not a valid S3 bucket name (lowercase letters, digits, '-' and '.')."
+
+    info "Vault bucket: $bucket   region: $region"
+    if [[ -n "${NAAT_VAULT_KEY_ID:-}" && -n "${NAAT_VAULT_SECRET:-}" ]]; then
+        kid="$NAAT_VAULT_KEY_ID"; ksec="$NAAT_VAULT_SECRET"
+    else
+        prompt_line "AWS access key id of the vault user: ";  kid="$REPLY_LINE"
+        prompt_secret "AWS secret access key: ";             ksec="$REPLY_SECRET"
+    fi
+    kid="$(printf '%s' "$kid" | tr -d '[:space:]')"; ksec="$(printf '%s' "$ksec" | tr -d '[:space:]')"
+    [[ -n "$kid" && -n "$ksec" ]] || die "both the access key id and the secret access key are needed."
+
+    make_work
+    V_BUCKET="$bucket"; V_REGION="$region"; V_PREFIX="envs"; V_KEY="$kid"; V_SECRET="$ksec"
+    if (( verify )); then
+        need_aws
+        vault_aws s3api head-bucket --bucket "$V_BUCKET" >/dev/null \
+            || die "that key cannot reach the bucket '$V_BUCKET' (see the AWS message above). Nothing was changed. (--no-verify skips this check)"
+        info "Key verified: it can reach s3://$V_BUCKET"
+    fi
+
+    printf 'aws_access_key_id=%s\naws_secret_access_key=%s\n' "$kid" "$ksec" | age_encrypt "${CFG[phrase]}" > "$WORK/vault-key.age" \
+        || die "encryption failed."
+    printf '# naat vault: the S3 bucket that keeps every group.\nbucket = %s\nregion = %s\nprefix = envs\n' "$bucket" "$region" > "$WORK/vault.conf"
+    ( umask 077; cat "$WORK/vault-key.age" > "$NAAT_HOME/vault-key.age"; cat "$WORK/vault.conf" > "$NAAT_HOME/vault.conf" )
+    info "Vault key locked with the master phrase and saved on this machine."
+
+    [[ -n "$repo_dir" ]] || repo_dir="$(git_clone_of "${CFG[tools_repo]}" || true)"
+    if [[ -n "$repo_dir" ]]; then
+        [[ -d "$repo_dir" ]] || die "--repo: '$repo_dir' is not a directory."
+        mkdir -p "$repo_dir/$VAULT_REPO_DIR"
+        cat "$WORK/vault-key.age" > "$repo_dir/$VAULT_REPO_DIR/vault-key.age"
+        cat "$WORK/vault.conf"    > "$repo_dir/$VAULT_REPO_DIR/vault.conf"
+        info ""
+        info "Written to $repo_dir/$VAULT_REPO_DIR/. Publish it so that other machines can use the vault:"
+        info "  cd $repo_dir && git add $VAULT_REPO_DIR && git commit -m 'naat vault key' && git push"
+    else
+        info ""
+        info "To let other machines use the vault, commit these two files in the ${CFG[tools_repo]} repository"
+        info "(or run this command inside a clone of it, or with --repo DIR):"
+        info ""
+        info "--- $VAULT_REPO_DIR/vault.conf"
+        cat "$WORK/vault.conf"
+        info "--- $VAULT_REPO_DIR/vault-key.age"
+        cat "$WORK/vault-key.age"
+    fi
+}
+
+vault_configure() {
+    require_phrase
+    need_aws
+    make_work
+    vault_fetch "$NAAT_HOME"
+    vault_open "$NAAT_HOME" "${CFG[phrase]}" \
+        || die "the master phrase of this machine does not open the vault key stored in ${CFG[tools_repo]}."
+    info "Vault: s3://$V_BUCKET/$V_PREFIX/   region $V_REGION   key ${V_KEY:0:4}...${V_KEY: -4}"
+    vault_aws s3api head-bucket --bucket "$V_BUCKET" >/dev/null \
+        || die "the vault key cannot reach the bucket '$V_BUCKET' (see the AWS message above)."
+    info "Access to the bucket: OK"
+    local ver groups
+    ver="$(vault_aws s3api get-bucket-versioning --bucket "$V_BUCKET" --query Status --output text 2>/dev/null)" || ver="unknown"
+    case "$ver" in
+        Enabled) info "Versioning: on" ;;
+        unknown) info "Versioning: could not be checked with this key" ;;
+        *)       warn "versioning is NOT on for this bucket: earlier versions of the files are not kept." ;;
+    esac
+    groups="$(s3_groups | tr '\n' ' ')" || groups=""
+    info "Groups in the vault: ${groups:-none yet}"
+}
+
+cmd_vault() {
+    local sub="${1:-configure}"
+    (( $# )) && shift
+    case "$sub" in
+        set-key)   vault_set_key "$@" ;;
+        configure) vault_configure "$@" ;;
+        *) usage_error "unknown 'vault' sub-command: $sub (set-key, configure)" ;;
+    esac
+}
+
+# ----------------------------------------------------------------------------
+# sync between ~/.naat/envs/NAME and s3://BUCKET/envs/NAME
+# Files are compared by content. After each push/pull naat records what S3
+# held ($SYNC_DIR/NAME); that record is how a later run knows which side
+# changed, and that somebody else changed S3 in between.
+# ----------------------------------------------------------------------------
+s3_groups() {   # names of the groups that exist in the vault
+    local out
+    out="$(vault_aws s3api list-objects-v2 --bucket "$V_BUCKET" --prefix "$V_PREFIX/" --delimiter / \
+            --query 'CommonPrefixes[].Prefix' --output text)" || return 1
+    [[ -z "$out" || "$out" == "None" ]] && return 0
+    tr '\t' '\n' <<< "$out" | sed -e "s#^$V_PREFIX/##" -e 's#/$##' | grep -v '^$' | LC_ALL=C sort
+}
+
+s3_list() {   # s3_list GROUP -> "md5<TAB>relative path", sorted
+    local out etag key rel
+    out="$(vault_aws s3api list-objects-v2 --bucket "$V_BUCKET" --prefix "$V_PREFIX/$1/" \
+            --query 'Contents[].[ETag,Key]' --output text)" || return 1
+    [[ -z "$out" || "$out" == "None" ]] && return 0
+    while IFS=$'\t' read -r etag key; do
+        etag="${etag//\"/}"
+        rel="${key#"$V_PREFIX/$1/"}"
+        [[ -n "$rel" && "$rel" != */ ]] || continue
+        printf '%s\t%s\n' "$etag" "$rel"
+    done <<< "$out" | LC_ALL=C sort -t$'\t' -k2
+}
+
+local_list() {   # local_list DIR -> "md5<TAB>relative path", sorted
+    [[ -d "$1" ]] || return 0
+    ( cd "$1" && find . -type f ! -name '*.tmp.*' -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do
+          printf '%s\t%s\n' "$(md5sum < "$f" | cut -d' ' -f1)" "$f"
+      done )
+}
+
+# sync_compare GROUP -> $WORK/sync.plan with "STATE<TAB>path":
+#   same         identical on both sides
+#   new_local    only here, never seen in S3
+#   new_remote   only in S3, never seen here
+#   mod_local    changed here since the last sync
+#   mod_remote   changed in S3 since the last sync
+#   conflict     changed on both sides (or never synced and different)
+#   gone_local   removed here, still in S3
+#   gone_remote  removed in S3, still here
+sync_compare() {
+    local g="$1"
+    make_work
+    mkdir -p "$SYNC_DIR"; chmod 700 "$SYNC_DIR"
+    local_list "$ENVS_DIR/$g" > "$WORK/sync.local"
+    s3_list "$g" > "$WORK/sync.remote" || die "could not list s3://$V_BUCKET/$V_PREFIX/$g/ (see the AWS message above)."
+    if [[ -f "$SYNC_DIR/$g" ]]; then cp "$SYNC_DIR/$g" "$WORK/sync.base"; else : > "$WORK/sync.base"; fi
+    awk -F'\t' -v fl="$WORK/sync.local" -v fr="$WORK/sync.remote" '
+        FILENAME == fl { L[$2] = $1; K[$2] = 1; next }
+        FILENAME == fr { R[$2] = $1; K[$2] = 1; next }
+        { B[$2] = $1 }
+        END {
+            for (k in K) {
+                l = (k in L); r = (k in R); b = (k in B)
+                if (l && r) {
+                    if (L[k] == R[k]) s = "same"
+                    else if (b && B[k] == R[k]) s = "mod_local"
+                    else if (b && B[k] == L[k]) s = "mod_remote"
+                    else s = "conflict"
+                }
+                else if (l) s = b ? "gone_remote" : "new_local"
+                else        s = b ? "gone_local"  : "new_remote"
+                print s "\t" k
+            }
+        }' "$WORK/sync.local" "$WORK/sync.remote" "$WORK/sync.base" | LC_ALL=C sort > "$WORK/sync.plan"
+}
+
+plan_files() {   # plan_files STATE... -> the paths in those states
+    local s
+    for s in "$@"; do awk -F'\t' -v s="$s" '$1 == s { print $2 }' "$WORK/sync.plan"; done
+}
+
+plan_show() {   # plan_show "Title" STATE...
+    local list line
+    list="$(plan_files "${@:2}")"
+    [[ -n "$list" ]] || return 0
+    info "$1"
+    while IFS= read -r line; do printf '    %s\n' "$line" >&2; done <<< "$list"
+}
+
+SYNC_YES=0
+sync_confirm() {   # sync_confirm "Question" -> 0 yes / 1 no
+    local rc=0
+    (( SYNC_YES )) && return 0
+    ask_yes_no "$1" || rc=$?
+    if (( rc == 2 )); then warn "nobody to ask: skipped (use --yes to accept)."; return 1; fi
+    return "$rc"
+}
+
+s3_url() { printf 's3://%s/%s/%s/%s' "$V_BUCKET" "$V_PREFIX" "$1" "$2"; }
+
+sync_finish() {   # remember what S3 holds now; keep everything private
+    # The record only moves forward for files that are now identical on both
+    # sides. A difference you declined to resolve keeps its earlier record, so
+    # the next push/pull still knows which side changed and asks again.
+    local g="$1"
+    s3_list "$g" > "$WORK/sync.remote" || die "could not read back s3://$V_BUCKET/$V_PREFIX/$g/"
+    local_list "$ENVS_DIR/$g" > "$WORK/sync.local"
+    [[ -f "$SYNC_DIR/$g" ]] || : > "$SYNC_DIR/$g"
+    awk -F'\t' -v fl="$WORK/sync.local" -v fr="$WORK/sync.remote" '
+        FILENAME == fl { L[$2] = $1; K[$2] = 1; next }
+        FILENAME == fr { R[$2] = $1; K[$2] = 1; next }
+        { B[$2] = $1 }
+        END {
+            for (k in K) {
+                if ((k in L) && (k in R) && L[k] == R[k]) print R[k] "\t" k
+                else if (k in B) print B[k] "\t" k
+            }
+        }' "$WORK/sync.local" "$WORK/sync.remote" "$SYNC_DIR/$g" | LC_ALL=C sort -t$'\t' -k2 > "$SYNC_DIR/$g.tmp.$$"
+    mv -f "$SYNC_DIR/$g.tmp.$$" "$SYNC_DIR/$g"
+    if [[ -d "$ENVS_DIR/$g" ]]; then chmod -R go-rwx "$ENVS_DIR/$g"; fi
+}
+
+sync_opts() {   # sets SYNC_YES, SYNC_ALL and ARGS (the group names)
+    SYNC_YES=0; SYNC_ALL=0; ARGS=()
+    while (( $# )); do
+        case "$1" in
+            --yes|-y) SYNC_YES=1; shift ;;
+            --all)    SYNC_ALL=1; shift ;;
+            -*)       usage_error "unknown option: $1" ;;
+            *)        ARGS+=("$1"); shift ;;
+        esac
+    done
+}
+SYNC_ALL=0
+
+status_one() {
+    local g="$1" n
+    sync_compare "$g"
+    n="$(grep -vc '^same' "$WORK/sync.plan" || true)"
+    if [[ "$n" == "0" ]]; then
+        info "[$g] in sync with S3 ($(wc -l < "$WORK/sync.plan") file(s))."
+        return 0
+    fi
+    info "[$g] differs from S3:"
+    plan_show "  only here (push sends them):"                        new_local
+    plan_show "  changed here (push sends them):"                     mod_local
+    plan_show "  only in S3 (pull brings them):"                      new_remote
+    plan_show "  changed in S3 since your last sync (pull brings them):" mod_remote
+    plan_show "  changed on BOTH sides (push or pull will ask):"      conflict
+    plan_show "  removed here, still in S3:"                          gone_local
+    plan_show "  removed in S3, still here:"                          gone_remote
+}
+
+env_status() {
+    sync_opts "$@"
+    vault_load
+    local g d seen=" "
+    if (( ${#ARGS[@]} )); then
+        for g in "${ARGS[@]}"; do env_target "$g"; status_one "$GROUP"; done
+        return 0
+    fi
+    for d in "$ENVS_DIR"/*/; do
+        [[ -f "${d}env.conf" ]] || continue
+        g="${d%/}"; g="${g##*/}"
+        seen+="$g "
+        status_one "$g"
+    done
+    while IFS= read -r g; do
+        [[ -n "$g" && "$seen" != *" $g "* ]] || continue
+        info "[$g] exists only in S3 (get it: naat env pull $g)."
+    done < <(s3_groups)
+    [[ "$seen" != " " ]] || info "No groups on this machine. Get them from S3: naat env pull --all"
+}
+
+push_one() {
+    local g="$1" d="$ENVS_DIR/$1" f n=0
+    env_check_group "$g" >&2 || warn "group '$g' has problems (above); it is pushed as it is."
+    sync_compare "$g"
+    local -a up=() del=()
+    while IFS= read -r f; do [[ -n "$f" ]] && up+=("$f"); done < <(plan_files new_local mod_local)
+
+    if [[ -n "$(plan_files mod_remote conflict)" ]]; then
+        plan_show "[$g] these files were changed in S3 since your last sync:" mod_remote conflict
+        if sync_confirm "    Overwrite them in S3 with your local versions?"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && up+=("$f"); done < <(plan_files mod_remote conflict)
+        fi
+    fi
+    if [[ -n "$(plan_files gone_remote)" ]]; then
+        plan_show "[$g] these files were removed in S3 but you still have them:" gone_remote
+        if sync_confirm "    Upload them again?"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && up+=("$f"); done < <(plan_files gone_remote)
+        fi
+    fi
+    if [[ -n "$(plan_files gone_local)" ]]; then
+        plan_show "[$g] you removed these files locally; they are still in S3:" gone_local
+        if sync_confirm "    Remove them from S3 too? (versioning keeps the earlier copies)"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && del+=("$f"); done < <(plan_files gone_local)
+        fi
+    fi
+
+    for f in "${up[@]}"; do
+        vault_aws s3 cp "$d/$f" "$(s3_url "$g" "$f")" --only-show-errors || die "upload of $f failed."
+        info "  sent     $f"; n=$(( n + 1 ))
+    done
+    for f in "${del[@]}"; do
+        vault_aws s3 rm "$(s3_url "$g" "$f")" --only-show-errors || die "removing $f from S3 failed."
+        info "  removed  $f (in S3)"; n=$(( n + 1 ))
+    done
+    sync_finish "$g"
+    if (( n )); then info "[$g] pushed: $n change(s)."; else info "[$g] nothing to push."; fi
+    [[ -z "$(plan_files new_remote)" ]] || info "[$g] S3 has files you do not have; get them with: naat env pull $g"
+}
+
+env_push() {
+    sync_opts "$@"
+    vault_load
+    local g d
+    if (( SYNC_ALL )); then
+        for d in "$ENVS_DIR"/*/; do
+            [[ -f "${d}env.conf" ]] || continue
+            g="${d%/}"; push_one "${g##*/}"
+        done
+    elif (( ${#ARGS[@]} )); then
+        for g in "${ARGS[@]}"; do env_target "$g"; push_one "$GROUP"; done
+    else
+        resolve_env; push_one "$GROUP"
+    fi
+}
+
+pull_one() {
+    local g="$1" d="$ENVS_DIR/$1" f n=0
+    sync_compare "$g"
+    if [[ ! -s "$WORK/sync.remote" ]]; then
+        info "[$g] S3 has nothing for this group yet (send it with: naat env push $g)."
+        return 0
+    fi
+    local -a down=() del=()
+    while IFS= read -r f; do [[ -n "$f" ]] && down+=("$f"); done < <(plan_files new_remote mod_remote)
+
+    if [[ -n "$(plan_files mod_local conflict)" ]]; then
+        plan_show "[$g] these files were changed on this machine and differ from S3:" mod_local conflict
+        if sync_confirm "    Replace your local versions with the ones in S3?"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && down+=("$f"); done < <(plan_files mod_local conflict)
+        fi
+    fi
+    if [[ -n "$(plan_files gone_local)" ]]; then
+        plan_show "[$g] you removed these files locally; they are still in S3:" gone_local
+        if sync_confirm "    Download them again?"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && down+=("$f"); done < <(plan_files gone_local)
+        fi
+    fi
+    if [[ -n "$(plan_files gone_remote)" ]]; then
+        plan_show "[$g] these files were removed in S3 but you still have them:" gone_remote
+        if sync_confirm "    Remove your local copies?"; then
+            while IFS= read -r f; do [[ -n "$f" ]] && del+=("$f"); done < <(plan_files gone_remote)
+        fi
+    fi
+
+    ( umask 077; mkdir -p "$d/keys" "$d/aws" "$d/github" )
+    for f in "${down[@]}"; do
+        case "/$f/" in */../*) die "unsafe path in S3: $f" ;; esac
+        ( umask 077; mkdir -p "$(dirname "$d/$f")" )
+        vault_aws s3 cp "$(s3_url "$g" "$f")" "$d/$f" --only-show-errors || die "download of $f failed."
+        chmod 600 "$d/$f"
+        info "  received $f"; n=$(( n + 1 ))
+    done
+    for f in "${del[@]}"; do
+        rm -f "$d/$f"
+        info "  removed  $f (here)"; n=$(( n + 1 ))
+    done
+    sync_finish "$g"
+    if (( n )); then info "[$g] pulled: $n change(s)."; else info "[$g] nothing to pull."; fi
+    [[ -z "$(plan_files new_local)" ]] || info "[$g] you have files that are not in S3; send them with: naat env push $g"
+}
+
+env_pull() {
+    sync_opts "$@"
+    vault_load
+    mkdir -p "$NAAT_HOME" "$ENVS_DIR"; chmod 700 "$NAAT_HOME" "$ENVS_DIR"
+    local g any=0
+    if (( SYNC_ALL )); then
+        while IFS= read -r g; do
+            [[ -n "$g" ]] || continue
+            valid_name "$g" || { warn "ignoring '$g' in S3: not a valid group name."; continue; }
+            pull_one "$g"; any=1
+        done < <(s3_groups)
+        (( any )) || info "The vault has no groups yet."
+    elif (( ${#ARGS[@]} )); then
+        for g in "${ARGS[@]}"; do
+            valid_name "$g" || usage_error "invalid group name '$g'."
+            pull_one "$g"
+        done
+    else
+        resolve_env; pull_one "$GROUP"
+    fi
+    if [[ -z "$(active_env)" ]] && is_central; then
+        info "No active group yet. Choose one: naat env use NAME   (see: naat env list)"
+    fi
+}
+
+env_remove_remote() {
+    sync_opts "$@"
+    (( ${#ARGS[@]} == 1 )) || usage_error "usage: naat env remove-remote NAME [--yes]"
+    set -- "${ARGS[0]}"
+    valid_name "$1" || usage_error "invalid group name '$1'."
+    vault_load
+    local n rc=0
+    n="$(s3_list "$1" | wc -l)"
+    (( n > 0 )) || { info "The vault has no group named '$1'."; return 0; }
+    info "s3://$V_BUCKET/$V_PREFIX/$1/ holds $n file(s)."
+    (( SYNC_YES )) || ask_yes_no "Remove group '$1' from S3? (bucket versioning keeps the earlier copies)" || rc=$?
+    (( rc != 2 )) || die "nobody to ask; nothing was removed."
+    (( rc == 0 )) || { info "Nothing was removed."; return 0; }
+    vault_aws s3 rm "s3://$V_BUCKET/$V_PREFIX/$1/" --recursive --only-show-errors || die "removal failed."
+    rm -f "$SYNC_DIR/$1"
+    info "Group '$1' removed from S3."
 }
 
 usage() {
     cat <<EOF
 naat $NAAT_VERSION - toolbox CLI for the tools stored in ${CFG[owner]}/${CFG[tools_repo]}
 
-Usage: naat <command> [arguments]
+Usage: naat [--env GROUP] [--host SERVER [--sudo]] <command> [arguments]
 
-Setup
-  configure                     Enter the secret phrase (decrypts the banyan token)
-  configure list                Review the configuration
-  configure aws [--force]       Install the AWS CLI keys kept in banyan
-                                ($AWS_REPO_DIR) into ~/.aws. Done automatically by
-                                'configure' on a new server; when ~/.aws already
-                                has different files you are asked before replacing
-  configure github [--force]    Same for the git/GitHub login kept in banyan
-                                ($GITHUB_REPO_DIR): ~/.gitconfig, ~/.git-credentials.
-                                Also prepares the folders listed in its repos.conf:
-                                safe.directory, git init, remote origin; a folder
-                                that does not exist is cloned
-  configure set KEY VALUE       Change a setting (owner, naat_repo, naat_branch,
-                                tools_repo, ref, scripts_dir, editor)
-  configure get KEY             Print one setting
-  update-banyan-token [TOKEN]   Encrypt a new banyan token with the phrase
-                                (asks for it when omitted; --repo DIR writes it
-                                into a clone of the naat repo; --no-verify)
-  sync-token                    Re-download the encrypted token from the naat repo
-
-Tools
+Tools (here, or on a server with --host)
   list [--ref REF]              Tools available in banyan
   list local                    Tools already downloaded
   download NAME [--no-edit] [--force] [--ref REF]
@@ -1519,28 +3027,53 @@ Tools
                                 Temporary download, run, then remove
   run NAME [ARGS...]            Run a tool that was already downloaded
 
-Remote machines (run any command above on another Linux server over SSH)
+Setting a machine up
+  configure                     Enter the phrase: the MASTER phrase on central,
+                                the GROUP phrase on a server of a group
+  configure list                Review the configuration of this machine
+  configure aws [--force]       Install the group's AWS keys into ~/.aws
+  configure github [--force]    Install the group's git login, git settings and
+                                prepare its code folders
+                                (existing different files: you are asked first)
+  configure set KEY VALUE       Change a setting (owner, naat_repo, naat_branch,
+                                tools_repo, ref, scripts_dir, editor)
+  enroll GROUP                  On a server, without central: set it up for GROUP
+                                using the master phrase once (it is not stored)
+  purge [--keep-credentials] [--yes]
+                                Remove everything naat put on this machine
+
+Groups (central) - each group has its servers, SSH keys, AWS keys, git login
+  env new NAME                  Create a group with sample files to fill in
+  env list | use NAME | show [NAME] | check [NAME]
+  env status [NAME]             Compare with S3
+  env push [NAME] | pull [NAME|--all]   Sync with S3 (asks before removing/overwriting)
+  env remove NAME               Remove a group from this machine
+  --env NAME / NAAT_ENV=NAME    Use that group for one command / one terminal
+
+Servers of the active group (central)
   host add NAME USER@ADDRESS [--key FILE] [--port N]
-                                Register a server (the key stays in your ~/.ssh)
-  host list | host remove NAME | host test NAME
-  --host NAME                   Run the command on that server, e.g.
+  host list [--all] | host remove NAME | host test NAME
+  --host NAME                   Run the command on that server over SSH, e.g.
+                                  naat --host web1 configure      (first time: enrolls it)
                                   naat --host web1 execute s3_restore
-                                  naat --host web1 --sudo configure github
-                                naat is installed there automatically; the phrase is
-                                sent with each command and never stored on the server
+                                naat installs itself there; no phrase is sent
   --sudo                        With --host: run it as root on the server
-  --key FILE, --port N          With --host USER@ADDRESS: use a server not registered
+
+Vault and phrases (central)
+  vault set-key                 Lock the S3 vault key with the master phrase
+  vault configure               Fetch the vault settings and test the bucket
+  update-banyan-token [TOKEN]   Lock a new banyan token with the master phrase
+  change-phrase                 Replace the master phrase
+  sync-token                    Re-download the locked banyan token
 
 Other
-  version                       Print the version
-  help                          This help
+  version, help
 
 ref: 'auto' (default) uses the latest GitHub Release of banyan, or the default
 branch when there is no release yet; 'latest' requires a release; anything
 else is a branch or tag name.
 
-Files: $NAAT_HOME/config, $NAAT_HOME/banyan-token.age, $(scripts_dir)/
-Environment: NAAT_HOME, NAAT_PHRASE (non-interactive use), NAAT_EDITOR
+Files: $NAAT_HOME/  (config, envs/GROUP/..., scripts/)
 EOF
 }
 
@@ -1555,23 +3088,39 @@ main() {
 
     extract_remote_opts "$@"
     set -- "${ARGS[@]}"
+    local cmd="${1:-help}"
+    # A server enrolled in a group is not a central.
+    if (( ! REMOTE_SESSION )) && find_bundle && ! is_central; then
+        if [[ -n "$R_HOST" ]]; then
+            die "this machine is a server of group '$(local_group_name)'; --host is used from central."
+        fi
+        case "$cmd" in
+            host|hosts|env|envs|group|vault|change-phrase|update-banyan-token|update-token|sync-token)
+                die "this machine is a server of group '$(local_group_name)'; 'naat $cmd' is used on central." ;;
+        esac
+    fi
     if [[ -n "$R_HOST" ]]; then
         (( ! REMOTE_SESSION )) || die "--host cannot be used from inside a remote session."
         remote_dispatch "$@"
     fi
 
-    local cmd="${1:-help}"
     (( $# )) && shift
     if (( REMOTE_SESSION )); then
         case "$cmd" in
-            host|hosts|update-banyan-token|update-token) die "'$cmd' is only available on the control machine." ;;
+            host|hosts|env|envs|group|vault|enroll|change-phrase|update-banyan-token|update-token|sync-token)
+                die "'$cmd' is only available on central." ;;
         esac
     fi
     case "$cmd" in
         configure)                         cmd_configure "$@" ;;
         update-banyan-token|update-token)  cmd_update_token "$@" ;;
         sync-token)                        cmd_sync_token "$@" ;;
+        change-phrase)                     cmd_change_phrase "$@" ;;
+        env|envs|group)                    cmd_env "$@" ;;
+        vault)                             cmd_vault "$@" ;;
         host|hosts)                        cmd_host "$@" ;;
+        enroll)                            cmd_enroll "$@" ;;
+        purge)                             cmd_purge "$@" ;;
         list|ls)                           cmd_list "$@" ;;
         download)                          cmd_download "$@" ;;
         execute|exec)                      cmd_execute "$@" ;;

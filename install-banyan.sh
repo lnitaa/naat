@@ -127,14 +127,16 @@ main() {
         *) say "Note: $bin_dir is not in your PATH." ;;
     esac
     say ""
-    say "Next steps:"
-    say "  naat configure          # enter the secret phrase"
-    say "  naat list               # tools available in banyan"
-    say "  naat download <tool>    # or: naat execute <tool>"
+    say "Next steps on the central machine:"
+    say "  naat configure                   # enter the MASTER phrase"
+    say "  naat env pull --all              # get your groups from the S3 vault"
+    say "  naat env use GROUP               # choose the group to work with"
+    say "  naat --host SERVER configure     # set a server of that group up"
     say ""
-    say "Remote servers (nothing to install there by hand):"
-    say "  naat host add web1 ubuntu@ADDRESS --key ~/.ssh/key.pem"
-    say "  naat --host web1 list"
+    say "On a server that central already enrolled:"
+    say "  naat configure                   # enter the phrase of its GROUP"
+    say ""
+    say "All commands: naat help"
 }
 
 # The whole script is wrapped in main() so that a truncated `curl | bash`
