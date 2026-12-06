@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-# install-banyan.sh - installs the `naat` CLI (toolbox for the banyan tools)
+# install-naat.sh - installs the `naat` CLI (toolbox for the banyan tools)
 #
-#   curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-banyan.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-naat.sh | sudo bash
 #
 # or download first, then install:
-#   curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-banyan.sh -O
-#   sudo bash install-banyan.sh
+#   curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-naat.sh -O
+#   sudo bash install-naat.sh
 #
 # Installs:
 #   /usr/local/bin/naat                       the CLI
@@ -18,7 +18,7 @@
 #
 # Options:      --uninstall     remove naat (user configuration in ~/.naat is kept)
 #               --ui            also install the searchable terminal interface
-#   curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui
+#   curl -fsSL https://get.naatb.com/ | sudo bash
 # Environment:  NAAT_OWNER, NAAT_REPO, NAAT_BRANCH   where to download from
 #               NAAT_PREFIX                           install prefix (/usr/local)
 #               NAAT_SOURCE_DIR                       install from a local clone
@@ -36,10 +36,10 @@ main() {
     local source_dir="${NAAT_SOURCE_DIR:-}"
 
     say()  { printf '%s\n' "$*"; }
-    fail() { printf 'install-banyan: error: %s\n' "$*" >&2; exit 1; }
+    fail() { printf 'install-naat: error: %s\n' "$*" >&2; exit 1; }
 
     local with_ui=0
-    (( $# <= 1 )) || fail "usage: install-banyan.sh [--ui | --uninstall]"
+    (( $# <= 1 )) || fail "usage: install-naat.sh [--ui | --uninstall]"
     case "${1:-}" in
         --ui) with_ui=1 ;;
         ''|--uninstall) ;;
@@ -63,7 +63,7 @@ main() {
         *) fail "unsupported CPU architecture: $(uname -m) (amd64 and arm64 are bundled)." ;;
     esac
     if [[ "$(id -u)" != "0" && ! -w "$prefix" ]]; then
-        fail "root is required to write in $prefix. Use: sudo bash install-banyan.sh"
+        fail "root is required to write in $prefix. Use: sudo bash install-naat.sh"
     fi
 
     # When run from inside a clone of the repo, install from it (no network).
@@ -135,9 +135,6 @@ main() {
     if (( with_ui )); then
         NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$tmp/install-naat-ui.sh" ||
             fail "the CLI is installed, but UI setup failed. Review the diagnostic above before retrying."
-        say "Open the interface as your normal user: naat ui"
-    elif [[ ! -x "$bin_dir/naat-ui" ]]; then
-        say "For the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
     fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;

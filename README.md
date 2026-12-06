@@ -14,16 +14,16 @@ an S3 bucket; see "How it is organized".
 
 For the CLI and searchable UI together, use the [one-command UI installation](#optional-terminal-interface). For the base CLI alone:
 
-    curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-banyan.sh | sudo bash
+    curl -fsSL https://get.naatb.com/naat | sudo bash
 
 or download first, then install:
 
-    curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-banyan.sh -O
-    sudo bash install-banyan.sh
+    curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-naat.sh -O
+    sudo bash install-naat.sh
 
 Installs `/usr/local/bin/naat` plus the bundled encryption binaries in
 `/usr/local/lib/naat/`. Linux amd64 and arm64; only `bash` and `curl` are
-required. Re-run to upgrade; `sudo bash install-banyan.sh --uninstall` removes it.
+required. Re-run to upgrade; `sudo bash install-naat.sh --uninstall` removes it.
 
 ## How it is organized
 
@@ -151,14 +151,14 @@ Banyan can publish a root-level `naat-repos.tsv`. Each non-comment row contains 
 
 ## Optional terminal interface
 
-Install or update both the CLI and its optional UI on the operator machine:
+Install the CLI and its optional UI on the operator machine:
 
 ```bash
-curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui
+curl -fsSL https://get.naatb.com/ | sudo bash
 naat ui
 ```
 
-Run `naat ui` as your normal user. The `--ui` argument goes after `bash -s --` so Bash passes it to the installer. Omit it for the usual base installation. For a fully offline installation from a checkout, run `sudo bash ./install-banyan.sh --ui`. The standalone installer also works with an existing base CLI:
+Run `naat ui` or `naat-ui` as your normal user. The default endpoint installs the base CLI when needed. For a fully offline installation from a checkout:
 
 ```bash
 sudo bash ./install-naat-ui.sh
@@ -185,7 +185,9 @@ stderr, data (`list`, `configure get`) to stdout. `NAAT_HOME` relocates `~/.naat
 
 ## Repository layout
 
-    install-banyan.sh               installer (curl | sudo bash)
+    install-naat.sh                 base CLI installer (/naat)
+    install-naat-ui.sh              CLI and UI installer (/)
+    bin/naat-ui                     searchable terminal interface
     bin/naat                        the CLI (bash)
     credentials/banyan-token.age    encrypted banyan token
     vendor/age/                     bundled age: binaries, source archive, checksums

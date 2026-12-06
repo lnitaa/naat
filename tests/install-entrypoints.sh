@@ -13,17 +13,26 @@ export NAAT_RAW_URL="file://$work/raw" NAAT_OWNER=test NAAT_REPO=naat NAAT_BRANC
 unset NAAT_SOURCE_DIR
 
 # Reading from stdin exercises the same argument and download path as curl | bash.
-bash -s <"$project/install-banyan.sh" >/dev/null
+bash -s <"$project/install-naat.sh" >/dev/null
 [[ ! -e "$NAAT_PREFIX/bin/naat-ui" ]]
 if "$NAAT_PREFIX/bin/naat" ui >"$work/message" 2>&1; then exit 1; fi
-grep -Fq -- 'bash -s -- --ui' "$work/message"
-bash -s -- --ui <"$project/install-banyan.sh"
+grep -Fq -- 'https://get.naatb.com/ | sudo bash' "$work/message"
+# The default route must bootstrap from stdin on an empty prefix.
+export NAAT_PREFIX="$work/default"
+bash -s <"$project/install-naat-ui.sh"
+# An older CLI in the same prefix must gain the ui subcommand, too.
+printf '#!/usr/bin/env bash\nexit 2\n' >"$work/base/bin/naat"
+NAAT_PREFIX="$work/base" bash -s <"$project/install-naat-ui.sh" >/dev/null
+"$work/base/bin/naat" ui --help | grep -F 'Usage: naat-ui'
 "$NAAT_PREFIX/bin/naat" ui --help | grep -F 'Usage: naat-ui'
 python3 "$project/tests/ui_pty.py" "$NAAT_PREFIX/bin/naat"
 cmp "$NAAT_HOME/config" "$work/original-config"
 
 export NAAT_PREFIX="$work/offline" NAAT_RAW_URL=file:///nonexistent
 mkdir "$NAAT_PREFIX"
-bash "$project/install-banyan.sh" --ui >/dev/null
+bash "$project/install-naat-ui.sh" >/dev/null
+"$NAAT_PREFIX/bin/naat-ui" --help | grep -F 'Usage: naat-ui'
+# Existing base-installer callers can still opt in with --ui.
+bash "$project/install-naat.sh" --ui >/dev/null
 "$NAAT_PREFIX/bin/naat" ui --help | grep -F 'Usage: naat-ui'
-printf 'PASS: base install, piped --ui, offline checkout and naat ui\n'
+printf 'PASS: CLI-only, default CLI + UI, offline checkout, --ui compatibility and naat ui\n'

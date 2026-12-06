@@ -8,7 +8,8 @@ fail() { printf 'install-naat-ui: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 Usage: bash install-naat-ui.sh [--uninstall]
-Install or update naat-ui and its bundled Linux picker. Uninstall removes
+Install naat if needed, then install or update naat-ui and its bundled picker.
+Uninstall removes
 the files owned by this installer. User-edited files are preserved.
 
 NAAT_PREFIX       install prefix (default /usr/local)
@@ -75,7 +76,6 @@ main() {
     local base_url="${NAAT_RAW_URL:-https://raw.githubusercontent.com}/${NAAT_OWNER:-lnitaa}/${NAAT_REPO:-naat}/${NAAT_BRANCH:-main}"
 
     if [[ "$action" == install ]]; then
-        [[ -x "$bindir/naat" ]] || command -v naat >/dev/null || fail "install base NAAT first (or select its prefix with NAAT_PREFIX)"
         case "$(uname -m)" in
             x86_64|amd64) arch=amd64 ;;
             aarch64|arm64) arch=arm64 ;;
@@ -136,6 +136,13 @@ main() {
         return
     fi
 
+    # A UI command catalog entry identifies a CLI that supports this launcher.
+    # Inspect the file without running the existing CLI as the installing user.
+    if [[ ! -x "$bindir/naat" ]] || ! grep -q '^ui[[:blank:]]' "$bindir/naat"; then
+        fetch install-naat.sh "$work/install-naat.sh"
+        NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$work/install-naat.sh"
+    fi
+
     mkdir -p -- "$bindir" "$libdir"
     local -a new=()
     printf '%s\n' "$receipt_header" > "$work/receipt"
@@ -158,7 +165,7 @@ main() {
         fi
     done
     if ! cmp -s -- "$work/receipt" "$receipt"; then publish "$work/receipt" "$receipt" 644; fi
-    printf 'NAAT UI is installed. Run %s/naat-ui\n' "$bindir"
+    printf 'NAAT UI is installed. Open it as your normal user with %s/naat-ui or naat ui.\n' "$bindir"
 }
 
 main "$@"

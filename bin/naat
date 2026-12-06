@@ -204,7 +204,7 @@ find_age() {
             return 0
         fi
     done
-    die "the bundled 'age' binaries were not found. Reinstall naat (install-banyan.sh)."
+    die "the bundled 'age' binaries were not found. Reinstall naat (install-naat.sh)."
 }
 
 # age_encrypt PHRASE   (plaintext on stdin, ASCII-armored ciphertext on stdout)
@@ -1225,7 +1225,7 @@ cmd_update_token() {
     if [[ -z "$repo_dir" ]] && command -v git >/dev/null 2>&1; then
         local top
         top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-        if [[ -n "$top" && -f "$top/install-banyan.sh" && -f "$top/bin/naat" ]]; then repo_dir="$top"; fi
+        if [[ -n "$top" && -f "$top/install-naat.sh" && -f "$top/bin/naat" ]]; then repo_dir="$top"; fi
     fi
     if [[ -n "$repo_dir" ]]; then
         [[ -d "$repo_dir" ]] || die "--repo: '$repo_dir' is not a directory."
@@ -2028,7 +2028,7 @@ remote_install() {
         if [[ -z "$agedir" && -x "$d/age" && -x "$d/age-plugin-batchpass" ]]; then agedir="$d"; fi
     done
     [[ -n "$agedir" ]] || die "the $arch encryption binaries are not on this machine, so naat cannot be installed on $RM_LABEL.
-       Reinstall naat here (install-banyan.sh installs both architectures)."
+       Reinstall naat here (install-naat.sh installs both architectures)."
 
     if [[ "$RM_VERSION" == "naat $NAAT_VERSION" ]]; then info "naat: refreshing naat $NAAT_VERSION on $H_NAME ..."
     elif [[ -n "$RM_VERSION" ]]; then info "naat: updating naat on $H_NAME ($RM_VERSION -> naat $NAAT_VERSION) ..."
@@ -3565,7 +3565,7 @@ main() {
         local launcher
         launcher="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/naat-ui"
         if [[ ! -x "$launcher" ]]; then
-            launcher="$(type -P naat-ui)" || die "install the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
+            launcher="$(type -P naat-ui)" || die "install the optional UI: curl -fsSL https://get.naatb.com/ | sudo bash"
         fi
         if [[ -n "$OPT_ENV" ]]; then export NAAT_ENV="$OPT_ENV"; fi
         exec "$launcher" "$@"

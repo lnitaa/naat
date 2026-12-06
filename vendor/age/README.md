@@ -8,7 +8,7 @@ depends on whatever `age`/`gpg` version a server happens to have.
 |------|---------|
 | `linux-amd64/`, `linux-arm64/` | `age` and `age-plugin-batchpass`, official static builds of the release in `VERSION` (no libc dependency: they run on Ubuntu 20.04, 22.04, 24.04, 26.04...) |
 | `src/age-<version>-source.tar.gz` | Official source archive of the same release, Go dependencies included |
-| `SHA256SUMS` | Checksums, verified by `install-banyan.sh` |
+| `SHA256SUMS` | Checksums, verified by `install-naat.sh` |
 
 `age-plugin-batchpass` is what lets naat pass the phrase non-interactively;
 the result is a standard passphrase-encrypted age file.
