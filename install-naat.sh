@@ -94,6 +94,23 @@ main() {
 
     fetch() { try_fetch "$@" || fail "could not read $1 from ${source_dir:-$base_url}"; }
 
+    ensure_unzip() {
+        if command -v unzip >/dev/null 2>&1; then return; fi
+        [[ "$(id -u)" == 0 ]] || fail "unzip is required for AWS CLI setup. Install unzip or rerun the installer with sudo."
+        say "Installing unzip for AWS CLI setup ..."
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends unzip ||
+                fail "could not install unzip using APT. Review the package manager output and retry."
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y unzip || fail "could not install unzip using DNF. Review the package manager output and retry."
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y unzip || fail "could not install unzip using YUM. Review the package manager output and retry."
+        else
+            fail "unzip is required for AWS CLI setup. Install unzip with your package manager and retry."
+        fi
+        command -v unzip >/dev/null 2>&1 || fail "unzip is still unavailable after package installation. Check your PATH."
+    }
+
     ensure_aws_cli() {
         if PATH="$bin_dir:$PATH" aws --version >/dev/null 2>&1; then return; fi
         if [[ -n "$source_dir" ]]; then
@@ -101,9 +118,10 @@ main() {
             return
         fi
 
-        say "Installing AWS CLI v2 ..."
         curl -fsSL --retry 3 -o "$tmp/install-aws-cli.sh" https://awscli.amazonaws.com/v2/install.sh ||
             fail "could not download the AWS CLI installer from AWS. Check network access and retry."
+        ensure_unzip
+        say "Installing AWS CLI v2 ..."
         if [[ "$prefix" == /usr/local ]]; then
             bash "$tmp/install-aws-cli.sh" --system || fail "AWS CLI installation failed. Review the AWS installer output and retry."
         else

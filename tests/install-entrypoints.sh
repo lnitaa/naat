@@ -35,7 +35,8 @@ chmod +x "$XDG_BIN_HOME/aws"
 INSTALL
 EOF
 printf '#!/usr/bin/env bash\nexit 1\n' >"$work/mock/aws"
-chmod +x "$work/mock/"{curl,aws}
+printf '#!/usr/bin/env bash\nexit 0\n' >"$work/mock/unzip"
+chmod +x "$work/mock/"{curl,aws,unzip}
 export PATH="$work/mock:$PATH"
 
 # Reading from stdin exercises the same argument and download path as curl | bash.
