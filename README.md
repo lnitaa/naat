@@ -179,7 +179,7 @@ Rerun the UI installer to update it. Identical files are reused. Modified or unm
 
 ### Review command history
 
-Direct CLI invocations and confirmed UI commands append a single summary per command to one file on the machine where you invoked NAAT, `history.tsv` in `NAAT_HOME` (normally `$HOME/.naat`). Its tab-separated columns contain the server, UTC timestamp, exit status, and a command summary. `(local)` identifies commands executed on this machine. The summary omits free-form arguments and prompt answers. Menu navigation and reading history create no entries. Bash continues to record commands normally by default.
+Direct CLI invocations and confirmed UI commands append a single summary per command to one file on the machine where you invoked NAAT, `history.tsv` in `NAAT_HOME` (normally `$HOME/.naat`). Its tab-separated columns contain the server, UTC timestamp, exit status, and a command summary. `(local)` identifies commands executed on this machine. The command column uses Bash quoting for recognized arguments, including repository names, credential-free Git URLs and paths. Unknown tools retain their name only. For Banyan, reviewed arguments include the Ubuntu desktop choice and S3 restore timestamp. Prompt answers and token values are omitted. Menu navigation and reading history create no entries. Bash continues to record commands normally by default.
 
 ```bash
 naat hst                # all recorded commands
@@ -196,11 +196,15 @@ To omit lines beginning with `naat` or `sudo naat` from the current Bash history
 For an install that removes its own command from the current interactive Bash history, copy **one complete line**. Choose the first for CLI and UI or the second for CLI only.
 
 ```bash
-(set -o pipefail; curl -fsSL https://get.naatb.com/ | sudo bash) && source /usr/local/lib/naat/history.bash forget-install /
-(set -o pipefail; curl -fsSL https://get.naatb.com/naat | sudo bash) && source /usr/local/lib/naat/history.bash forget-install /naat
+(set -o pipefail; curl -fsSL https://get.naatb.com/ | sudo bash) && source /usr/local/lib/naat/history.bash forget-naat-hst /
+(set -o pipefail; curl -fsSL https://get.naatb.com/naat | sudo bash) && source /usr/local/lib/naat/history.bash forget-naat-hst /naat
 ```
 
-The helper runs after both pipeline stages succeed. It checks the latest in-memory entry against the complete installation line and its URL before deleting that one entry. Other commands, open shells and existing history files remain untouched. Use the ordinary install commands to retain the installation line. Custom history hooks that immediately save commands to disk can retain a copy.
+Run `source /usr/local/lib/naat/history.bash forget-naat-hst` to clean the latest 30 entries in this interactive Bash session. It removes matching filter commands (`on` and `off`, including trailing comments), its own invocation and at most one exact NAAT installation line, newest first. The previous installation syntax with `forget-install` is still supported.
+
+Both `naat update-token` and `naat update-banyan-token` accept `--token VALUE` or `--token=VALUE`. Positional tokens are rejected. Omit the flag to enter the token privately. Replaying the history entry prompts again. Typing a token inline can expose it in Bash history and process listings.
+
+The original `forget-install` helper runs after both pipeline stages succeed. It checks the latest in-memory entry against the complete installation line and its URL before deleting that one entry. Other commands, open shells and existing history files remain untouched. Use the ordinary install commands to retain the installation line. Custom history hooks that immediately save commands to disk can retain a copy.
 
 ## Automation
 

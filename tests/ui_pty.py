@@ -281,7 +281,7 @@ def test_ui(launcher):
             terminal.send(b"\r")
 
         rows = history_rows(launcher.with_name("naat"), env)
-        assert [r[3] for r in rows[:2]] == ["naat repo add", "naat download demo:hello.sh"]
+        assert [r[3] for r in rows[:2]] == ["naat repo add demo https://ui-fixture.invalid/tools", "naat download --no-edit demo:hello.sh"]
         rows = rows[2:]
         assert [row[0] for row in rows] == ["(local)"] * 4, rows
         assert [row[2] for row in rows] == ["0", "7", "7", "0"], rows

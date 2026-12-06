@@ -12,7 +12,7 @@
 #   naat configure list             review the configuration
 #   naat configure aws              install the AWS keys kept in banyan
 #   naat configure github           install the git/GitHub login kept in banyan
-#   naat update-banyan-token TOKEN  encrypt a new banyan token with the phrase
+#   naat update-banyan-token --token TOKEN  encrypt a new banyan token with the phrase
 #   naat list                       tools available in banyan
 #   naat download NAME              download a tool and open it in an editor
 #   naat execute  NAME [ARGS]       temporary download, run, remove
@@ -34,7 +34,7 @@
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.9.4"
+NAAT_VERSION="0.9.5"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -125,14 +125,13 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Only retain the fixed menu command and, for tool operations, its name.
-# Never pass arbitrary script arguments, paths to keys, refs or prompts to disk.
+# Resolve CLI aliases to a fixed action before selecting history fields.
 cli_history_action() {
     local cmd=$1 sub="${2:-}"
     case "$cmd" in
         ui|--ui|hst) return ;;
         exec) cmd=execute ;; ls) cmd=list ;; envs|group) cmd=env ;; hosts) cmd=host ;;
-        update-token) cmd=update-banyan-token ;; --help|-h) cmd=help ;; --version|-V) cmd=version ;;
+        update-token|update-banyan-token) printf '%s\n' update-banyan-token; return ;; --help|-h) cmd=help ;; --version|-V) cmd=version ;;
     esac
     case "$cmd:$sub" in
         purge:--root-plan|purge:--root-apply) return ;;
@@ -148,8 +147,108 @@ cli_history_action() {
         END { if (exact != "") print exact; else if (known != "") print known }'
 }
 
+# The caller supplies the command array. External repository names never match.
+history_tool_arguments() {
+    local tool="$1" arg
+    shift
+    case "$tool" in
+        ubuntu_rdp|ubuntu_rdp.sh|vm/ubuntu_rdp/ubuntu_rdp.sh)
+            while (( $# )); do
+                case "$1" in
+                    --desktop) [[ ${2:-} =~ ^(auto|gnome|xfce)$ ]] || break
+                               words+=("$1" "$2"); shift 2 ;;
+                    --desktop=auto|--desktop=gnome|--desktop=xfce|-h|--help) words+=("$1"); shift ;;
+                    *) break ;;
+                esac
+            done ;;
+        s3_restore|s3_restore.sh|backup_restore/server_to_s3/s3_restore.sh)
+            if [[ $# == 1 && "$1" =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}-[0-9]{2}-[0-9]{2}$ ]]; then words+=("$1"); fi ;;
+        restore_linux|restore_linux.sh|backup_restore/backup_restore_linux/restore_linux.sh)
+            for arg in "$@"; do
+                case "$arg" in
+                    -y|--yes|-h|--help) words+=("$arg") ;;
+                    *) valid_name "$arg" || break; words+=("$arg") ;;
+                esac
+            done ;;
+    esac
+}
+# Append recognized fields only. Script arguments belong to the tool, not NAAT.
+history_arguments() {
+    local flags="" options="" fields="" flag value field name
+    case "$HISTORY_ACTION" in
+        update-banyan-token) flags="--no-verify"; options="--repo" ;;
+        'vault set-key') flags="--no-verify"; options="--repo --region --bucket" ;;
+        change-phrase) options="--naat-repo --banyan-repo" ;;
+        'repo add'|'repo set') fields="name url"; options="--ref" ;;
+        'repo show'|'repo remove'|'repo reset'|enroll|'host remove') fields=name ;;
+        'host add') fields="name target"; options="--key --port" ;;
+        'env pull'|'env push'|'env status') fields=names; flags="--all --yes -y" ;;
+        'env list') flags=--rows ;;
+        'env new') fields=name; flags=--import-current ;;
+        'env remove'|'env remove-remote') fields=name; flags="--yes -y" ;;
+        'env use'|'env show'|'env check') fields=name ;;
+        'repo list'|'host list') flags="--rows --all" ;;
+        'configure aws'|'configure github') flags="--force -f --yes -y"; options=--ref ;;
+        'configure get') fields=setting ;;
+        'configure set') fields="setting setting_value" ;;
+        purge) flags="--keep-credentials --yes -y --all-credentials --this-is-central" ;;
+        list|'list local') flags="--local local --rows"; options="--ref --source" ;;
+        execute|run|download) fields=tool; flags="-- --no-edit --force -f"; options=--ref ;;
+        help) fields="topic topic" ;;
+    esac
+    local setting=""
+    while (( $# )); do
+        flag="${1%%=*}"
+        if [[ "$flag" == --token ]]; then
+            if [[ "$1" == --token && $# -gt 1 ]]; then shift; fi
+        elif [[ -n "$flags" && "$1" != *[[:space:]]* && " $flags " == *" $1 "* ]]; then
+            words+=("$1")
+        elif [[ -n "$options" && "$flag" == --* && "$flag" != *[[:space:]]* && " $options " == *" $flag "* ]]; then
+            if [[ "$1" == *=* ]]; then value="${1#*=}"
+            else (( $# >= 2 )) || break; shift; value="$1"; fi
+            case "$flag" in
+                --ref) valid_repo_ref "$value" || break ;;
+                --region|--source|--bucket) valid_name "$value" || break ;;
+                --port) [[ "$value" =~ ^[0-9]+$ ]] || break ;;
+                *) [[ -n "$value" && "$value" != -* && "$value" != *://* ]] || break ;;
+            esac
+            words+=("$flag" "$value")
+        else
+            field="${fields%% *}"
+            case "$field" in
+                name|names) valid_name "$1" || break ;;
+                url) valid_repo_url "$1" || break ;;
+                target) [[ "$1" =~ ^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.:-]+$ ]] || break ;;
+                setting) case "$1" in owner|naat_repo|naat_branch|tools_repo|ref|scripts_dir|editor|active_group) setting="$1" ;; *) break ;; esac ;;
+                setting_value)
+                    case "$setting" in
+                        scripts_dir) [[ "$1" != *://* ]] || break ;;
+                        editor) valid_name "$1" || break ;;
+                        *) valid_repo_ref "$1" || break ;;
+                    esac ;;
+                topic) command_catalog | awk -F '\t' -v w="$1" '{n=split($1,a," "); for(i=1;i<=n;i++) if(a[i]==w) ok=1} END{exit !ok}' || break ;;
+                tool)
+                    [[ "$1" != *//* && "$1" =~ ^([[:alnum:]_.-]+:)?[[:alnum:]_.][[:alnum:]_./\ -]*$ ]] || break
+                    name="${1#banyan:}"; words+=("$1"); shift
+                    if [[ "$HISTORY_ACTION" != download ]]; then
+                        history_tool_arguments "$name" "$@"
+                        break
+                    fi
+                    fields=""; continue ;;
+                *) break ;;
+            esac
+            words+=("$1")
+            if [[ "$field" != names ]]; then
+                if [[ "$fields" == *" "* ]]; then fields="${fields#* }"; else fields=""; fi
+            fi
+        fi
+        shift
+    done
+    return 0
+}
+
 prepare_history() {
-    local server="$1" group="$2" tool=""
+    local server="$1" group="$2"
     shift 2
     [[ -n "$HISTORY_ACTION" && "$HISTORY_ACTION" != hst ]] || return 0
     [[ "$server" != *[[:cntrl:]]* ]] || return 0
@@ -157,27 +256,19 @@ prepare_history() {
     if valid_name "$group"; then words+=(--env "$group"); fi
     if [[ "$server" != '(local)' && "$HISTORY_ACTION" != 'host test' ]]; then
         words+=(--host "$server")
+        [[ -z "$R_KEY" ]] || words+=(--key "$R_KEY")
+        [[ -z "$R_PORT" ]] || words+=(--port "$R_PORT")
         (( ! R_SUDO )) || words+=(--sudo)
     fi
     read -r -a action_words <<< "$HISTORY_ACTION"
     words+=("${action_words[@]}")
-    case "$HISTORY_ACTION" in
-        'host test') words+=("$server") ;;
-        download|run|execute)
-            shift  # CLI verb
-            while (( $# )); do
-                case "$1" in
-                    --ref) (( $# > 1 )) || break; shift 2 ;;
-                    --ref=*|--no-edit|--force|-f|--) shift ;;
-                    -*) break ;;
-                    *) tool="$1"; break ;;
-                esac
-            done
-            # Exclude URLs, control characters, and values outside tool-name syntax.
-            if [[ "$tool" != *//* && "$tool" =~ ^([[:alnum:]_.-]+:)?[[:alnum:]_.][[:alnum:]_./\ -]*$ ]]; then
-                words+=("$tool")
-            fi ;;
-    esac
+    if [[ "$HISTORY_ACTION" == 'host test' ]]; then
+        words+=("$server")
+    elif (( $# )); then
+        shift # verb
+        if (( ${#action_words[@]} == 2 && $# )); then shift; fi
+        history_arguments "$@"
+    fi
     HISTORY_SERVER="$server"
     printf -v HISTORY_COMMAND '%q ' "${words[@]}"
 }
@@ -1254,11 +1345,19 @@ cmd_update_token() {
     local new="" repo_dir="" verify=1
     while (( $# )); do
         case "$1" in
+            --token|--token=*)
+                [[ -z "$new" ]] || usage_error "only one --token is allowed."
+                if [[ "$1" == --token ]]; then
+                    (( $# >= 2 )) || usage_error "--token needs a value."
+                    shift; new="$1"
+                else new="${1#--token=}"; fi
+                [[ -n "$new" ]] || usage_error "--token needs a value."
+                shift ;;
             --repo)      (( $# >= 2 )) || usage_error "--repo needs a directory."; repo_dir="$2"; shift 2 ;;
             --no-verify) verify=0; shift ;;
             -h|--help)   usage; exit 0 ;;
             -*)          usage_error "unknown option: $1" ;;
-            *)           [[ -z "$new" ]] || usage_error "only one token expected."; new="$1"; shift ;;
+            *)           usage_error "use --token VALUE or omit it for the hidden prompt." ;;
         esac
     done
 
@@ -1829,7 +1928,7 @@ extract_remote_opts() {
             --port)   (( $# >= 2 )) || usage_error "--port needs a number."; R_PORT="$2"; shift 2 ;;
             --port=*) R_PORT="${1#--port=}"; shift ;;
             --sudo)   R_SUDO=1; shift ;;
-            --ref)    ARGS+=("$1"); shift; if (( $# )); then ARGS+=("$1"); shift; fi ;;
+            --ref|--token) ARGS+=("$1"); shift; if (( $# )); then ARGS+=("$1"); shift; fi ;;
             --)       ARGS+=("$1"); stop=1; shift ;;
             -*)       ARGS+=("$1"); shift ;;
             *)
@@ -3619,7 +3718,7 @@ host remove	Servers	Remove a server from inventory	host remove NAME
 host test	Servers	Check SSH access to a registered server	host test NAME
 vault set-key	Vault	Enter and encrypt the vault key on central	vault set-key [--bucket NAME] [--region REGION] [--repo DIR]
 vault configure	Vault	Fetch and test the S3 vault settings	vault configure
-update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--repo DIR]
+update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--token TOKEN] [--repo DIR]
 change-phrase	Vault	Change the central master phrase	change-phrase
 sync-token	Vault	Refresh the encrypted Banyan token	sync-token
 hst	Other	Review CLI and UI command history	hst [--SERVER | -local]
@@ -3686,7 +3785,7 @@ Servers of the active group (central)
 Vault and phrases (central)
   vault set-key                 Lock the S3 vault key with the master phrase
   vault configure               Fetch the vault settings and test the bucket
-  update-banyan-token [TOKEN]   Lock a new banyan token with the master phrase
+  update-banyan-token [--token TOKEN]   Lock a new banyan token with the master phrase
   change-phrase                 Replace the master phrase
   sync-token                    Re-download the locked banyan token
 

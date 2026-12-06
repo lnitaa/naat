@@ -21,11 +21,12 @@ grep -Fq -- 'https://get.naatb.com/ | sudo bash' "$work/message"
 # The default route must bootstrap from stdin on an empty prefix.
 export NAAT_PREFIX="$work/default"
 bash -s <"$project/install-naat-ui.sh"
-# Simulate the preceding release, with offline documentation and no history command.
-sed -i '/^hst[[:blank:]]/d' "$work/base/bin/naat"
+# Simulate a preceding release with an older Bash history helper.
+sed -i 's/forget-naat-hst/previous-helper/g' "$work/base/lib/naat/history.bash"
 NAAT_PREFIX="$work/base" bash -s <"$project/install-naat-ui.sh" >/dev/null
 "$work/base/bin/naat" ui --help | grep -F 'Usage: naat-ui'
 "$work/base/bin/naat" help hst | grep -F hst
+grep -q 'forget-naat-hst)' "$work/base/lib/naat/history.bash"
 "$work/base/bin/naat" docs | cmp "$project/README.md" -
 "$NAAT_PREFIX/bin/naat" ui --help | grep -F 'Usage: naat-ui'
 python3 "$project/tests/ui_pty.py" "$NAAT_PREFIX/bin/naat"

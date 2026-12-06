@@ -139,6 +139,7 @@ main() {
     # Upgrade older installations so the UI and CLI share the history and guide commands.
     if [[ ! -x "$bindir/naat" || ! -s "$prefix/lib/naat/history.bash" || ! -s "$prefix/share/doc/naat/README.md" ]] ||
         ! grep -q '^ui[[:blank:]]' "$bindir/naat" || ! grep -q '^docs[[:blank:]]' "$bindir/naat" ||
+        ! grep -q 'forget-naat-hst)' "$prefix/lib/naat/history.bash" ||
         ! grep -q '^hst[[:blank:]]' "$bindir/naat"; then
         fetch install-naat.sh "$work/install-naat.sh"
         NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$work/install-naat.sh"

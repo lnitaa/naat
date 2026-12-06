@@ -2,6 +2,7 @@
 import os
 import pty
 import select
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -61,6 +62,47 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "orig=pwd" in run('echo "orig=$HISTIGNORE"').decode()
         rows = Path(env["NAAT_HOME"], "history.tsv").read_text().splitlines()
         assert len(rows) == 4 and all(row.endswith("\tnaat version") for row in rows[1:]), rows
+        on, off = f"source {helper} on", f"source {helper} off"
+        run(on)
+        run(off)
+        for n in range(30):
+            run(f"echo filler-{n}")
+        run(on + "    # activar el filtro")
+        run(off)
+        run("history -s '" + line + "'")
+        run("history -s '" + line + "'")
+        run(f"source {helper} forget-naat-hst")
+        run('history -w "$HOME/check"')
+        cleaned = Path(tmp, "check").read_text().splitlines()
+        assert on + "    # activar el filtro" not in cleaned
+        assert cleaned.count(off) == 2 and cleaned.count(line) == 3, cleaned
+        assert f"source {helper} forget-naat-hst" not in cleaned and neighbor in cleaned, cleaned
+
+        cli = str(prefix / "bin/naat")
+        repo = Path(tmp, "checkout with spaces")
+        repo.mkdir()
+        token = "only-a-test-marker"
+        cli_env = dict(env, NAAT_PHRASE="long synthetic test phrase for a disposable test")
+        for verb in ["update-token", "update-banyan-token"]:
+            for args in [["--token", token], ["--token=" + token]]:
+                subprocess.run([cli, verb, *args, "--repo", str(repo), "--no-verify"],
+                               env=cli_env, cwd=tmp, check=True, stdout=subprocess.DEVNULL)
+            rejected = subprocess.run([cli, verb, token], env=cli_env, cwd=tmp, capture_output=True)
+            assert rejected.returncode and token.encode() not in rejected.stderr
+        log = Path(env["NAAT_HOME"], "history.tsv").read_text()
+        assert token not in log and "--token" not in log
+        command = log.splitlines()[-2].split("\t")[-1]
+        assert shlex.split(command) == ["naat", "update-banyan-token", "--repo", str(repo), "--no-verify"]
+        for tool_args, recorded in [
+            (["ubuntu_rdp", "--desktop", "xfce"], ["ubuntu_rdp", "--desktop", "xfce"]),
+            (["s3_restore", "2026/12/06-14-30"], ["s3_restore", "2026/12/06-14-30"]),
+            (["other.sh", "--token", token], ["other.sh"]),
+        ]:
+            # The scripts are deliberately absent. Verify the failed invocation's history only.
+            result = subprocess.run([cli, "run", *tool_args], env=cli_env, cwd=tmp, capture_output=True)
+            assert result.returncode
+            row = Path(env["NAAT_HOME"], "history.tsv").read_text().splitlines()[-1]
+            assert shlex.split(row.split("\t")[-1]) == ["naat", "run", *recorded]
         print("PASS: exact single-entry cleanup, failed install retention, reversible Bash filter and CLI recording")
     finally:
         shell.terminate()
