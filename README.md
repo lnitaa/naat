@@ -22,8 +22,9 @@ or download first, then install:
     sudo bash install-naat.sh
 
 Installs `/usr/local/bin/naat` plus the bundled encryption binaries in
-`/usr/local/lib/naat/`. Linux amd64 and arm64; only `bash` and `curl` are
-required. Re-run to upgrade; `sudo bash install-naat.sh --uninstall` removes it.
+`/usr/local/lib/naat/` on Linux amd64 and arm64. Both online installers reuse a working `aws` command or install AWS CLI v2 using the [AWS installer](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html). Checkout-based offline installs skip the AWS download. Install the AWS CLI separately if you need to enroll a server or use the S3 vault after an offline install.
+
+Re-run to upgrade. `sudo bash install-naat.sh --uninstall` removes NAAT and leaves the AWS CLI available for other tools.
 
 ## Read the guide offline
 

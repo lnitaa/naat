@@ -22,4 +22,4 @@ flowchart LR
     server -->|Runs chosen script on server| apps
 ```
 
-Banyan can also publish shared repository registrations and vault settings. For private named repositories, Git access belongs to the account fetching the code. See [how NAAT is organized](../../README.md#how-it-is-organized) and [named Git repositories](../../README.md#named-git-repositories).
+The online NAAT installers provision the AWS CLI when needed for the S3 vault and server self-enrollment. Banyan can also publish shared repository registrations and vault settings. For private named repositories, Git access belongs to the account fetching the code. See [installation](../../README.md#install), [how NAAT is organized](../../README.md#how-it-is-organized) and [named Git repositories](../../README.md#named-git-repositories).

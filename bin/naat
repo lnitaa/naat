@@ -3186,8 +3186,8 @@ V_BUCKET=""; V_REGION=""; V_PREFIX=""; V_KEY=""; V_SECRET=""
 need_aws() {
     command -v "${NAAT_AWS:-aws}" >/dev/null 2>&1 && return 0
     die "the AWS CLI (the 'aws' command) is required for this and is not installed.
-       Ubuntu:  sudo snap install aws-cli --classic
-       Other:   https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+       Rerun the online NAAT installer to install it, or see:
+       https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
 }
 
 # Runs the AWS CLI with the vault key only: your own ~/.aws is neither read

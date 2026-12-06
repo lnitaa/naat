@@ -144,6 +144,10 @@ main() {
         fetch install-naat.sh "$work/install-naat.sh"
         NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$work/install-naat.sh"
     else
+        if [[ -z "$source_dir" ]] && ! PATH="$bindir:$PATH" aws --version >/dev/null 2>&1; then
+            fetch install-naat.sh "$work/install-naat.sh"
+            NAAT_PREFIX="$prefix" bash "$work/install-naat.sh" --ensure-aws-cli
+        fi
         # Keep the existing CLI and its matching guide. Retry optional viewers
         # that could not be installed previously or have since been removed.
         local viewer host_path

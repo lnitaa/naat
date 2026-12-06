@@ -40,11 +40,12 @@ main() {
     say()  { printf '%s\n' "$*"; }
     fail() { printf 'install-naat: error: %s\n' "$*" >&2; exit 1; }
 
-    local with_ui=0 viewers_only=0
+    local with_ui=0 viewers_only=0 aws_only=0
     (( $# <= 1 )) || fail "usage: install-naat.sh [--ui | --uninstall]"
     case "${1:-}" in
         --ui) with_ui=1 ;;
         --ensure-doc-viewers) viewers_only=1 ;; # Used by the UI installer on an existing base install.
+        --ensure-aws-cli) aws_only=1 ;; # Used by the UI installer on an existing base install.
         ''|--uninstall) ;;
         *) fail "unknown option: $1 (expected --ui or --uninstall)" ;;
     esac
@@ -93,6 +94,25 @@ main() {
 
     fetch() { try_fetch "$@" || fail "could not read $1 from ${source_dir:-$base_url}"; }
 
+    ensure_aws_cli() {
+        if PATH="$bin_dir:$PATH" aws --version >/dev/null 2>&1; then return; fi
+        if [[ -n "$source_dir" ]]; then
+            say "AWS CLI unavailable. The offline install skips it; S3 vault commands and self-enrollment require it."
+            return
+        fi
+
+        say "Installing AWS CLI v2 ..."
+        curl -fsSL --retry 3 -o "$tmp/install-aws-cli.sh" https://awscli.amazonaws.com/v2/install.sh ||
+            fail "could not download the AWS CLI installer from AWS. Check network access and retry."
+        if [[ "$prefix" == /usr/local ]]; then
+            bash "$tmp/install-aws-cli.sh" --system || fail "AWS CLI installation failed. Review the AWS installer output and retry."
+        else
+            XDG_DATA_HOME="$prefix/share" XDG_BIN_HOME="$bin_dir" bash "$tmp/install-aws-cli.sh" ||
+                fail "AWS CLI installation failed. Review the AWS installer output and retry."
+        fi
+        PATH="$bin_dir:$PATH" aws --version || fail "the AWS CLI installer finished, but aws --version failed."
+    }
+
     install_viewer() {
         local name="$1" stage="$tmp/$1-assets" host_path
         host_path="$(type -P "$name")"
@@ -122,6 +142,7 @@ main() {
     }
 
     if (( viewers_only )); then ensure_viewers; return; fi
+    if (( aws_only )); then ensure_aws_cli; return; fi
 
     if [[ -n "$source_dir" ]]; then
         say "Installing naat from $source_dir ..."
@@ -161,6 +182,7 @@ main() {
     head -n 1 "$tmp/naat" | grep -q '^#!' || fail "the downloaded naat script looks wrong."
     sed -i 's/\r$//' "$tmp/naat"
 
+    ensure_aws_cli
     install -d -m 755 "$bin_dir" "$lib_dir" "$doc_dir"
     install -m 644 "$tmp/history.bash" "$lib_dir/history.bash"
     if ! cmp -s "$tmp/README.md" "$doc_dir/README.md"; then install -m 644 "$tmp/README.md" "$doc_dir/README.md"; fi
@@ -192,6 +214,9 @@ main() {
     say ""
     say "On a server that central already enrolled:"
     say "  naat configure                   # enter the phrase of its GROUP"
+    say ""
+    say "To enroll a server without central access:"
+    say "  naat enroll GROUP                # enter the MASTER phrase on a trusted server"
     say ""
     say "All commands: naat help"
 }
