@@ -120,7 +120,49 @@ access alone. `--keep-credentials` leaves the AWS keys and git login in place.
 - **sudo:** `sudo naat ...` reuses the configuration of the user who ran sudo
   when root has none.
 
-## Automation / future UI
+## Named Git repositories
+
+NAAT 0.9 supports public HTTPS and private HTTPS or SSH Git repositories in addition to the existing Banyan toolbox. A local public repository registration needs only Git and the clone URL. To use a private source, configure Git access in the account that will fetch it. Use ordinary clone URLs without embedded credentials.
+
+```bash
+naat repo add ops https://git.example.org/team/tools.git --ref stable
+naat repo list                         # includes origin: builtin, local or shared
+naat repo show ops
+naat repo set ops git@git.example.org:team/tools.git --ref main
+naat list --source ops
+naat download --no-edit ops:install/setup.sh
+naat run ops:install/setup.sh "test profile"
+naat --env lab --host web1 execute ops:install/setup.sh "test profile"
+```
+
+Use the path from `list --source`. A qualified download saves a checkout under `$NAAT_HOME/checkouts/NAME`. The entry script runs from the root of that checkout. A repeated download keeps edits at the same revision. If the upstream revision or URL changes, an explicit `download --force` moves the old checkout, including local changes, under `$NAAT_HOME/repo-backups` before replacing it. `execute` uses a fresh temporary copy. `run` uses the saved copy without fetching. Unqualified tool names keep the familiar Banyan behavior.
+
+### Define a repository once for the fleet
+
+Banyan can publish a root-level `naat-repos.tsv`. Each non-comment row contains an alias, clone URL and optional branch or tag, separated by literal tabs. Configured clients fetch the file on first discovery and cache it for their configured Banyan source/ref. Publish shared changes through the normal Banyan release or branch workflow, then run `naat repo sync` on clients to refresh the cache. An authenticated central sends the selected non-secret source definition over its existing SSH session. Each target fetches private code using its own Git access.
+
+- `repo set NAME URL [--ref REF]` overrides the shared definition locally.
+- `repo remove NAME` unregisters the alias on this machine. A local removal survives a shared refresh. Its saved files, locally edited tools and installed application remain available. You can still use `naat run NAME:path.sh`.
+- `repo reset NAME` discards a local override or removal and resumes following Banyan's definition, if present.
+
+`repos.conf` still describes the existing work directories prepared by `naat configure github`. For a new project, register its Git URL and use the project's own install/configure scripts. A project can optionally supply `naat-tools.tsv` at its root with a relative script path, searchable description and usage hint per tab-separated line.
+
+## Optional terminal interface
+
+Install the UI on the operator machine from a NAAT checkout:
+
+```bash
+sudo bash ./install-naat-ui.sh
+naat-ui
+```
+
+The installer reads the checkout directly, including the matching Linux amd64 or arm64 `fzf` executable. Its binaries, pinned upstream source, license and checksums ship in [vendor/fzf](vendor/fzf/README.md). For a custom prefix set `NAAT_PREFIX` as with the base installer. To install using source files in another location, set `NAAT_SOURCE_DIR`. The managed servers only need the base CLI.
+
+Type to filter command names and descriptions. Open **Browse tools** to load scripts from the selected source, then search for an operation such as `remote desktop`. Choose the environment and host for the action, review the arguments and run the displayed command. Input, editors and live output use the same terminal as the CLI. Press Esc to return. `naat help execute` also gives command-specific help without the UI.
+
+Rerun the UI installer to update it. Identical files are reused. Modified or unmanaged destinations are preserved and named in the diagnostic. To remove the UI, run `sudo bash ./install-naat-ui.sh --uninstall` with the same prefix. The installer owns its launcher and private picker and leaves base NAAT and user data in place.
+
+## Automation
 
 Everything works without a terminal:
 

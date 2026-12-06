@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Searchable frontend to the installed NAAT CLI. All operations run in the
+# foreground so scripts, editors, SSH and credential prompts retain the TTY.
+set -uo pipefail
+
+fail() { printf 'naat-ui: %s\n' "$*" >&2; exit 1; }
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    printf '%s\n' 'Usage: naat-ui' 'Search commands, browse tools and select an environment or host.' \
+        'Select Browse tools to load the selected repository. Then search by name, path or description.' \
+        'Type to filter, use the arrow keys to move, Enter to select, and Esc to go back.'
+    exit 0
+fi
+(( $# == 0 )) || fail "usage: naat-ui [--help]"
+[[ -t 0 && -t 1 ]] || fail "an interactive terminal is required; use naat help for the CLI"
+
+bindir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+if [[ -n "${NAAT_CLI:-}" ]]; then cli=("$NAAT_CLI")
+elif [[ -x "$bindir/naat" ]]; then cli=("$bindir/naat")
+elif [[ -f "$bindir/naat" ]]; then cli=(bash "$bindir/naat")
+else cli=(naat); fi
+
+case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) arch=unsupported ;;
+esac
+picker="${NAAT_FZF:-$bindir/../lib/naat-ui/fzf}"
+if [[ ! -x "$picker" && -z "${NAAT_FZF:-}" ]]; then
+    picker="$bindir/../vendor/fzf/linux-$arch/fzf"
+fi
+[[ -x "$picker" ]] || fail "the bundled fzf executable is missing for $arch; reinstall the optional NAAT UI"
+
+group=""; host=""; source_name=banyan; remote_sudo=0
+tools=""; tool_kind=tool; menu=""; selection=""; rows=""; context=()
+last_status=""
+
+group_options() {
+    context=()
+    [[ -z "$group" ]] || context+=(--env "$group")
+}
+
+load_rows() {
+    local raw
+    raw="$("${cli[@]}" "$@")" || return 1
+    if [[ "${raw%%$'\n'*}" != naat-rows-v1 ]]; then
+        printf 'naat-ui: this CLI does not provide naat-rows-v1 for %s; update the CLI and UI together.\n' "$*" >&2
+        return 1
+    fi
+    rows=""
+    if [[ "$raw" == *$'\n'* ]]; then
+        # Discard records containing terminal control sequences. Tabs are fields.
+        rows="$(LC_ALL=C awk 'NR>1 {check=$0; gsub(/\t/,"",check); if (check !~ /[[:cntrl:]]/) print}' <<< "$raw")"
+    fi
+}
+
+pick() {
+    local prompt="$1" header="$2" items="$3"; shift 3
+    [[ -n "$items" ]] || { printf 'No matching entries.\n' >&2; return 1; }
+    selection="$(FZF_DEFAULT_OPTS= FZF_DEFAULT_OPTS_FILE=/dev/null "$picker" \
+        --layout=reverse --prompt="$prompt > " --header="$header" --delimiter=$'\t' "$@" <<< "$items")"
+}
+
+pause_screen() {
+    local answer
+    read -r -p 'Press Enter to continue. ' answer || exit 0
+}
+
+select_context() {
+    local mode="$1" items="" value=""
+    group_options
+    case "$mode" in
+        group)
+            load_rows env list --rows || { pause_screen; return; }
+            items="$rows";;
+        host)
+            load_rows "${context[@]}" host list --rows || { pause_screen; return; }
+            items="$rows";;
+        source)
+            load_rows repo list --rows || { pause_screen; return; }
+            items="$rows";;
+    esac
+    case "$mode" in
+        group) items=$'(active)\tUse the CLI active environment'${items:+$'\n'"$items"} ;;
+        host) items=$'(local)\tRun on this machine'${items:+$'\n'"$items"} ;;
+    esac
+    pick "$mode" 'Enter selects    Esc returns' "$items" || return
+    value="${selection%%$'\t'*}"
+    case "$mode" in
+        group)
+            [[ "$value" != '(active)' ]] || value=""
+            group="$value"; host=""; remote_sudo=0; tools="" ;;
+        host)
+            [[ "$value" != '(local)' ]] || value=""
+            host="$value"; remote_sudo=0; tools="" ;;
+        source)
+            source_name="$value"; tools="" ;;
+    esac
+}
+
+load_tools() {
+    local kind="$1" location="$source_name"
+    local -a query=(list --source "$source_name" --rows)
+    if [[ "$kind" == saved ]]; then
+        group_options
+        query=("${context[@]}")
+        if [[ -n "$host" ]]; then
+            query+=(--host "$host")
+            (( remote_sudo )) && query+=(--sudo)
+        fi
+        query+=(list local --rows)
+        location="${host:-this machine}"
+    fi
+    if load_rows "${query[@]}"; then
+        tool_kind="$kind"
+        tools="$rows"
+        [[ -n "$tools" ]] || { printf 'No tools found in %s.\n' "$location"; pause_screen; }
+    else
+        pause_screen
+    fi
+}
+
+make_menu() {
+    local id section summary syntax privilege="" saved_target="this machine"
+    (( remote_sudo )) && privilege=" (sudo)"
+    [[ -z "$host" ]] || saved_target="$host over SSH"
+    printf 'nav\ttools\tBrowse tools\tLoad scripts from %s to search their names and descriptions\n' "$source_name"
+    printf 'nav\tsaved\tSaved tools\tRead downloads on %s\n' "$saved_target"
+    printf 'nav\tsource\tRepository\t%s\n' "$source_name"
+    printf 'nav\tgroup\tEnvironment\t%s\n' "${group:-active group}"
+    printf 'nav\thost\tTarget\t%s%s\n' "${host:-local}" "$privilege"
+    [[ -z "$host" ]] || printf 'nav\tsudo\tRemote sudo\t%s\n' "${privilege:-off}"
+    if [[ -n "$tools" ]]; then
+        while IFS=$'\t' read -r id summary syntax; do
+            [[ -n "$id" && "$id" != -* ]] && printf '%s\t%s\t%s\t%s\t%s\n' "$tool_kind" "$id" "$id" "${summary:-No description published}" "$syntax"
+        done <<< "$tools"
+    fi
+    while IFS=$'\t' read -r id section summary syntax; do
+        printf 'cmd\t%s\t%s\t%s · %s\t%s\n' "$id" "$id" "$section" "$summary" "$syntax"
+    done <<< "$commands"
+}
+
+# Print a display-only command. Run uses the original array, never this string.
+preview() {
+    local value hide_next=0
+    printf '  naat'
+    for value in "$@"; do
+        if (( hide_next )); then printf ' <hidden>'; hide_next=0; continue; fi
+        case "${value,,}" in
+            --*password|--*passphrase|--*secret|--*token|--*api-key)
+                printf ' %q' "$value"; hide_next=1 ;;
+            --*password=*|--*passphrase=*|--*secret=*|--*token=*|--*api-key=*|http://*@*|https://*@*)
+                printf ' <hidden>' ;;
+            *) printf ' %q' "$value" ;;
+        esac
+    done
+    printf '\n'
+}
+
+perform() {
+    local kind="$1" id="$2" summary="$3" syntax="$4" command line rc=0 registration="" read_args=1
+    local -a words args=() prefix=()
+    printf '\n%s\n%s\n' "$id" "$summary"
+    [[ -z "$syntax" ]] || printf 'Usage: %s\n' "$syntax"
+    if [[ "$kind" == tool ]]; then
+        pick 'Action' 'Choose an action for this tool    Esc returns' \
+            $'execute\tRun a temporary copy\ndownload\tSave a copy for editing\nrun\tRun the saved copy' || return
+        command="${selection%%$'\t'*}"
+        words=("$command" "$id")
+        if [[ "$command" == execute ]]; then
+            IFS= read -r -p 'Optional repository ref (empty for default): ' line || return
+            [[ -z "$line" ]] || words=(execute --ref "$line" "$id")
+        fi
+    elif [[ "$kind" == saved ]]; then
+        command=run
+        words=(run "$id")
+    else
+        command="$id"
+        read -r -a words <<< "$id"
+        case "$id" in
+            list) words+=(--source "$source_name") ;;
+            "repo reset")
+                IFS= read -r -p 'Repository name (including hidden registrations): ' registration || return
+                [[ -n "$registration" ]] || return
+                words+=("$registration"); read_args=0 ;;
+            "repo show"|"repo set"|"repo remove")
+                load_rows repo list --rows || { pause_screen; return; }
+                if [[ "$id" != 'repo show' ]]; then
+                    rows="$(awk -F '\t' '$1 != "banyan"' <<< "$rows")"
+                fi
+                if [[ -z "$rows" ]]; then printf 'No editable registrations.\n'; pause_screen; return; fi
+                pick 'Registration' "Choose a registration for $id    Esc returns" "$rows" || return
+                registration="${selection%%$'\t'*}"
+                words+=("$registration")
+                if [[ "$id" == 'repo set' ]]; then printf 'Enter the replacement URL, then optional --ref and its value.\n'
+                else read_args=0; fi ;;
+        esac
+    fi
+    group_options
+    prefix=("${context[@]}")
+    case "${words[0]}" in
+        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help)
+            printf 'Target: this machine\n' ;;
+        *)
+            if [[ -n "$host" ]]; then
+                prefix+=(--host "$host")
+                (( remote_sudo )) && prefix+=(--sudo)
+            fi
+            printf 'Target: %s\n' "${host:-this machine}" ;;
+    esac
+    # The token command accepts a positional token; always use its hidden prompt.
+    if [[ "$read_args" == 1 && "$command" != update-banyan-token && ( "$kind" != cmd || "$syntax" != "$id" ) ]]; then
+        if [[ "$command" == download ]]; then
+            printf 'Download options: --no-edit, --force, --ref REF (no script arguments).\n'
+        fi
+        printf 'Enter each non-secret argument on its own line. Keep spaces inside a value; do not add shell quotes.\n'
+        while IFS= read -r -p 'Argument (empty to finish): ' line; do
+            [[ -n "$line" ]] || break
+            args+=("$line")
+        done
+    fi
+    preview "${prefix[@]}" "${words[@]}" "${args[@]}"
+    read -r -p 'Run this command? [y/N] ' line || return
+    [[ "$line" == [yY] || "${line,,}" == yes ]] || return
+    "${cli[@]}" "${prefix[@]}" "${words[@]}" "${args[@]}" || rc=$?
+    if (( rc == 0 )) && [[ "$registration" == "$source_name" ]]; then
+        case "$id" in
+            'repo set') tools="" ;;
+            'repo remove'|'repo reset') source_name=banyan; tools="" ;;
+        esac
+    fi
+    last_status="Last command: $command · exit $rc"
+    printf '\n%s\n' "$last_status"
+    pause_screen
+}
+
+load_rows help --rows || exit 1
+commands="$rows"
+[[ -n "$commands" ]] || fail "the CLI returned an empty command list"
+while :; do
+    menu="$(make_menu)"
+    heading="Environment: ${group:-active}    Target: ${host:-local}    Repository: $source_name"
+    (( remote_sudo )) && heading+='    sudo'
+    heading+=$'\nType to search    Enter opens    Esc exits'
+    [[ -n "$tools" ]] || heading+=$'\nChoose Browse tools to load this repository before searching for a script.'
+    [[ -z "$last_status" ]] || heading+=$'\n'"$last_status"
+    pick NAAT "$heading" "$menu" --with-nth=3.. || exit 0
+    IFS=$'\t' read -r kind id label summary syntax <<< "$selection"
+    if [[ "$kind" == nav ]]; then
+        case "$id" in
+            tools) load_tools tool ;;
+            saved) load_tools saved ;;
+            group|host|source) select_context "$id" ;;
+            sudo) remote_sudo=$((1 - remote_sudo)); tools="" ;;
+        esac
+    else
+        perform "$kind" "$id" "$summary" "$syntax"
+    fi
+done

@@ -1,6 +1,7 @@
 # Scripts must keep LF line endings even when the repo is edited on Windows.
 *.sh        text eol=lf
 bin/naat    text eol=lf
+bin/naat-ui text eol=lf
 *.age       text eol=lf
 *.md        text
 vendor/age/SHA256SUMS text eol=lf
@@ -8,4 +9,9 @@ vendor/age/VERSION    text eol=lf
 vendor/age/LICENSE    text eol=lf
 # Bundled executables and source archive: never touch.
 vendor/age/linux-*/*  binary
+vendor/fzf/linux-*/fzf binary
+vendor/fzf/SHA256SUMS text eol=lf
+vendor/fzf/UPSTREAM_SHA256SUMS text eol=lf
+vendor/fzf/VERSION text eol=lf
+vendor/fzf/LICENSE text eol=lf
 *.tar.gz              binary

@@ -34,7 +34,7 @@
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.8.0"
+NAAT_VERSION="0.9.0"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -1255,42 +1255,383 @@ cmd_sync_token() {
     info "Encrypted token refreshed from ${CFG[owner]}/${CFG[naat_repo]}."
 }
 
+# Named Git sources. The built-in Banyan provider and its credential flow stay
+# separate. Local rows shadow shared ones; "-" is a local removal marker.
+REPO_LOCAL="$NAAT_HOME/repos.tsv"
+SHARED_REPO_PATH="naat-repos.tsv"
+declare -A REPO_URLS=() REPO_REFS=() REPO_ORIGINS=()
+SESSION_SOURCE="" SESSION_URL="" SESSION_REF=""
+
+check_repo_name() {
+    valid_name "$1" && [[ "$1" != banyan ]] || usage_error "choose a repository alias other than 'banyan' using letters, digits, dot, underscore or dash."
+}
+
+valid_repo_url() {
+    local https='^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?/[a-zA-Z0-9_./%+~-]+$'
+    local ssh='^ssh://([a-zA-Z0-9][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?/[a-zA-Z0-9_./%+~-]+$'
+    local scp='^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*:[a-zA-Z0-9_./~][a-zA-Z0-9_./%+~-]*$'
+    [[ "$1" =~ $https || "$1" =~ $ssh || "$1" =~ $scp ]]
+}
+
+valid_repo_ref() {
+    [[ -z "$1" || ( "$1" =~ ^[[:alnum:]][[:alnum:]./_+-]*$ && "$1" != *..* ) ]]
+}
+
+read_repo_file() {
+    local file="$1" origin="$2" line name rest url ref count=0
+    local -A seen=()
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"; (( ++count ))
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *$'\t'* ]] || die "invalid $origin repository definition on line $count (expected tab-separated fields)."
+        name="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+        url="${rest%%$'\t'*}"; ref=""
+        [[ "$rest" != *$'\t'* ]] || ref="${rest#*$'\t'}"
+        valid_name "$name" && [[ "$name" != banyan ]] || die "invalid alias in $origin definitions on line $count."
+        [[ -z "${seen[$name]:-}" ]] || die "duplicate alias '$name' in $origin definitions."
+        seen[$name]=1
+        if [[ "$origin" != local || "$url" != - || -n "$ref" ]]; then
+            valid_repo_url "$url" && valid_repo_ref "$ref" || die "invalid URL or ref in $origin definitions on line $count. Use HTTPS or SSH without tokens."
+        fi
+        REPO_URLS[$name]="$url"; REPO_REFS[$name]="$ref"; REPO_ORIGINS[$name]="$origin"
+    done < "$file"
+}
+
+repo_cache_file() {
+    local key
+    key="$(printf '%s\0' "$API_URL" "${CFG[owner]}" "${CFG[tools_repo]}" "${CFG[ref]}" | sha256sum)"
+    printf '%s/repositories-%s.tsv' "$CACHE_DIR" "${key%% *}"
+}
+
+sync_repo_file() {
+    # An external --ref applies to the tool only, never the shared definitions.
+    local cache="$1" REF="" OPT_REF=""
+    make_work
+    get_token
+    resolve_ref
+    gh_api "application/vnd.github.raw+json" "$(repo_api)/contents/$SHARED_REPO_PATH?ref=$(urlencode_path "$REF")" "$WORK/shared.tsv"
+    case "$HTTP_CODE" in
+        200) read_repo_file "$WORK/shared.tsv" shared ;;
+        404)
+            # GitHub also reports 404 on denied access. Confirm this revision
+            # exists before replacing an existing cache with an empty one.
+            gh_api "application/vnd.github+json" "$(repo_api)/git/trees/$(urlencode_path "$REF")" "$WORK/repo-access.json"
+            [[ "$HTTP_CODE" == 200 ]] || api_fail "$HTTP_CODE" "checking the Banyan revision"
+            : > "$WORK/shared.tsv" ;;
+        *) api_fail "$HTTP_CODE" "reading $SHARED_REPO_PATH" ;;
+    esac
+    mkdir -p -m 700 "$CACHE_DIR"
+    # Atomically publish a complete, validated copy on the cache filesystem.
+    local staged
+    staged="$(mktemp "$CACHE_DIR/.repositories.XXXXXXXX")"
+    if ! cp "$WORK/shared.tsv" "$staged" || ! mv -fT "$staged" "$cache"; then
+        rm -f "$staged"; die "could not save shared repository definitions."
+    fi
+}
+
+load_repos() {
+    local hint="${1:-}" mode="${2:-fetch}" cache
+    REPO_URLS=(); REPO_REFS=(); REPO_ORIGINS=()
+    read_repo_file "$REPO_LOCAL" local
+    # A local registration, including a mask, works entirely offline.
+    if [[ -n "$hint" && -n "${REPO_ORIGINS[$hint]:-}" ]]; then return 0; fi
+    cache="$(repo_cache_file)"
+    if [[ "$mode" == fetch && ! -f "$cache" && ( -n "$TOKEN" || -n "${CFG[phrase]}" ) ]]; then
+        sync_repo_file "$cache"
+    fi
+    read_repo_file "$cache" shared
+    read_repo_file "$REPO_LOCAL" local
+}
+
+repo_lookup() {
+    local alias="$1"
+    check_repo_name "$alias"
+    if (( REMOTE_SESSION )) && [[ "$alias" == "$SESSION_SOURCE" ]]; then
+        valid_repo_url "$SESSION_URL" && valid_repo_ref "$SESSION_REF" || die "invalid repository definition from central."
+        REPO_URLS[$alias]="$SESSION_URL"; REPO_REFS[$alias]="$SESSION_REF"
+    else
+        load_repos "$alias"
+    fi
+    [[ -n "${REPO_URLS[$alias]:-}" && "${REPO_URLS[$alias]}" != - ]] || die "repository '$alias' is not registered. See: naat repo list"
+}
+
+repo_mutate() (
+    local action="$1" alias="$2" url="$3" ref="$4" old="" staged
+    umask 077
+    mkdir -p "$NAAT_HOME"
+    need_cmd flock
+    exec 9>>"$NAAT_HOME/.repos.lock"
+    flock -x 9 || die "could not lock the repository registrations."
+    if [[ "$action" == add || "$action" == reset ]]; then load_repos "$alias" cached
+    else load_repos "$alias"; fi
+    old="${REPO_URLS[$alias]:-}"
+    case "$action" in
+        add)
+            if [[ -n "$old" && "$old" != - ]]; then
+                [[ "$old" == "$url" && "${REPO_REFS[$alias]}" == "$ref" ]] && return 0
+                die "repository '$alias' already exists. Use: naat repo set $alias URL [--ref REF]"
+            fi ;;
+        reset)
+            [[ "${REPO_ORIGINS[$alias]:-}" == local ]] || return 0 ;;
+        set|remove)
+            [[ -n "$old" && "$old" != - ]] || die "repository '$alias' is not registered."
+            [[ "$old" != "$url" || "${REPO_REFS[$alias]}" != "$ref" ]] || return 0 ;;
+    esac
+    staged="$(mktemp "$NAAT_HOME/.repos.XXXXXXXX")"
+    trap 'rm -f "$staged"' EXIT
+    if [[ -f "$REPO_LOCAL" ]]; then awk -F '\t' -v name="$alias" '$1 != name' "$REPO_LOCAL" > "$staged"; fi
+    if [[ "$action" != reset ]]; then printf '%s\t%s\t%s\n' "$alias" "$url" "$ref" >> "$staged"; fi
+    mv -fT "$staged" "$REPO_LOCAL"
+    info "Repository registration '$alias' updated."
+)
+
+cmd_repo() {
+    local action="${1:-list}" name url ref="" rows=0
+    (( $# == 0 )) || shift
+    case "$action" in
+        list)
+            if [[ "${1:-}" == --rows ]]; then rows=1; shift; fi
+            (( $# == 0 )) || usage_error "usage: naat repo list [--rows]"
+            load_repos
+            if (( rows )); then printf 'naat-rows-v1\n'; fi
+            printf 'banyan\tbuiltin\t%s/%s\t%s\n' "${CFG[owner]}" "${CFG[tools_repo]}" "${CFG[ref]}"
+            for name in "${!REPO_URLS[@]}"; do
+                [[ "${REPO_URLS[$name]}" != - ]] || continue
+                printf '%s\t%s\t%s\t%s\n' "$name" "${REPO_ORIGINS[$name]}" "${REPO_URLS[$name]}" "${REPO_REFS[$name]}"
+            done | LC_ALL=C sort ;;
+        show|inspect)
+            (( $# == 1 )) || usage_error "usage: naat repo show NAME"
+            name="$1"
+            if [[ "$name" == banyan ]]; then
+                printf 'name: banyan\norigin: builtin\nrepository: %s/%s\nref: %s\n' "${CFG[owner]}" "${CFG[tools_repo]}" "${CFG[ref]}"
+            else
+                repo_lookup "$name"
+                printf 'name: %s\norigin: %s\nurl: %s\nref: %s\n' "$name" "${REPO_ORIGINS[$name]}" "${REPO_URLS[$name]}" "${REPO_REFS[$name]:-(default branch)}"
+            fi ;;
+        add|set)
+            (( $# == 2 || $# == 4 )) || usage_error "usage: naat repo $action NAME URL [--ref REF]"
+            name="$1"; url="$2"; check_repo_name "$name"
+            if (( $# == 4 )); then [[ "$3" == --ref ]] || usage_error "expected --ref REF"; ref="$4"; fi
+            valid_repo_url "$url" || usage_error "use a credential-free HTTPS or SSH Git URL."
+            valid_repo_ref "$ref" || usage_error "invalid Git branch or tag."
+            make_work
+            repo_mutate "$action" "$name" "$url" "$ref" ;;
+        remove|reset)
+            (( $# == 1 )) || usage_error "usage: naat repo $action NAME"
+            check_repo_name "$1"
+            make_work
+            repo_mutate "$action" "$1" - "" ;;
+        sync)
+            (( $# == 0 )) || usage_error "usage: naat repo sync"
+            sync_repo_file "$(repo_cache_file)"
+            info "Shared repository definitions refreshed from Banyan." ;;
+        *) usage_error "usage: naat repo add|list|show|set|remove|reset|sync" ;;
+    esac
+}
+
+valid_entry_path() {
+    [[ -n "$1" && "$1" != /* && "$1" != *[[:cntrl:]]* && "$1" == *.sh &&
+       "/$1/" != *'//'* && "/$1/" != *'/../'* && "/$1/" != *'/./'* && "/$1/" != *'/.git/'* ]]
+}
+
+# Require the selected executable to be a regular, tracked file below the
+# checkout, with no symlinks in its path. Other project files remain intact.
+check_entry() {
+    local root="$1" path="$2" actual
+    valid_entry_path "$path" || usage_error "expected SOURCE:relative/path.sh"
+    [[ -d "$root" && ! -L "$root" ]] || die "no saved checkout. Download the tool first."
+    actual="$(realpath -e -- "$root/$path" 2>/dev/null)" || die "script '$path' is missing from the checkout."
+    [[ -f "$actual" && "$actual" == "$(realpath -e -- "$root")/$path" ]] || die "script '$path' is not a regular file within the checkout."
+    git -C "$root" ls-files --error-unmatch -- ":(literal)$path" >/dev/null 2>&1 || die "script '$path' is not tracked in this checkout."
+}
+
+clone_external() {
+    local alias="$1" dest="$2" ref="${OPT_REF:-${REPO_REFS[$1]}}" commit
+    local -a flags=(--quiet --depth 1 --single-branch)
+    need_cmd git
+    if [[ -n "$ref" ]]; then
+        valid_repo_ref "$ref" || usage_error "invalid Git branch or tag."
+        flags+=(--branch "$ref")
+    fi
+    git -c advice.detachedHead=false clone "${flags[@]}" -- "${REPO_URLS[$alias]}" "$dest" || die "could not clone '$alias' as $(id -un). Verify repository access and the requested ref."
+    commit="$(git -C "$dest" rev-parse HEAD)" || die "no commit available for '$alias'."
+    info "Fetched $alias at $commit"
+}
+
+read_tool_notes() {
+    local file="$1" line path rest summary usage
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" == *$'\t'* && "$line" != \#* ]] || continue
+        path="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+        summary="${rest%%$'\t'*}"; usage=""
+        [[ "$rest" != *$'\t'* ]] || usage="${rest#*$'\t'}"
+        valid_entry_path "$path" && [[ "$summary$usage" != *[[:cntrl:]]* ]] || continue
+        summaries[$path]="$summary"; usages[$path]="$usage"
+    done < "$file"
+}
+
+list_checkout() {
+    local root="$1" alias="$2" rows="$3" path actual
+    local -A summaries=() usages=()
+    local base
+    base="$(realpath -e -- "$root")" || return 1
+    if (( rows )); then read_tool_notes "$root/naat-tools.tsv"; fi
+    make_work
+    git -C "$root" ls-files -z -- '*.sh' > "$WORK/tracked" || die "could not read the checkout for '$alias'."
+    while IFS= read -r -d '' path; do
+        valid_entry_path "$path" || continue
+        actual="$(realpath -e -- "$root/$path" 2>/dev/null)" || continue
+        [[ -f "$actual" && "$actual" == "$base/$path" ]] || continue
+        if (( rows )); then
+            printf '%s:%s\t%s\t%s\n' "$alias" "$path" "${summaries[$path]:-}" "${usages[$path]:-}"
+        else
+            printf '%s:%s\n' "$alias" "$path"
+        fi
+    done < "$WORK/tracked"
+}
+
+# Keep saved checkouts after repo removal. Publish replacement only after the
+# requested script was found in the new checkout; retain the previous tree.
+save_checkout() (
+    local fresh="$1" dest="$2" alias="$3" force="$4" backup
+    umask 077
+    mkdir -p "$NAAT_HOME/checkouts"
+    need_cmd flock
+    exec 9>>"$NAAT_HOME/checkouts/.$alias.lock"
+    flock -x 9 || die "could not lock checkout '$alias'."
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        [[ -d "$dest/.git" && ! -L "$dest" ]] || die "existing destination '$dest' is not a NAAT checkout."
+        if [[ "$(git -C "$dest" rev-parse HEAD)" == "$(git -C "$fresh" rev-parse HEAD)" &&
+              "$(git -C "$dest" config --get remote.origin.url)" == "${REPO_URLS[$alias]}" && "$force" == 0 ]]; then
+            info "Using existing checkout (including local edits): $dest"
+            return 0
+        fi
+        (( force )) || die "checkout '$alias' already exists at a different revision or origin; use --force to back it up and refresh."
+        mkdir -p "$NAAT_HOME/repo-backups"
+        backup="$(mktemp -d "$NAAT_HOME/repo-backups/$alias.XXXXXXXX")"
+        mv -T "$dest" "$backup/checkout" || die "could not back up '$alias'."
+        if ! mv -T "$fresh" "$dest"; then
+            mv -T "$backup/checkout" "$dest" || die "could not restore checkout; previous files are in $backup/checkout."
+            die "could not publish the new checkout."
+        fi
+        info "Previous checkout kept in $backup/checkout"
+    else
+        mv -T "$fresh" "$dest"
+    fi
+)
+
+run_external() (
+    local root="$1" path="$2"; shift 2
+    cd -- "$root" || exit 1
+    unset NAAT_PHRASE NAAT_MASTER_PHRASE NAAT_NEW_PHRASE NAAT_GROUP_PHRASE NAAT_VAULT_KEY_ID NAAT_VAULT_SECRET
+    if [[ -x "./$path" ]]; then exec "./$path" "$@"; fi
+    exec bash "./$path" "$@"
+)
+
+external_tool() {
+    local action="$1" id="$2" edit="$3" force="$4"; shift 4
+    local alias="${id%%:*}" path="${id#*:}" root rc=0
+    check_repo_name "$alias"
+    valid_entry_path "$path" || usage_error "expected SOURCE:relative/path.sh"
+    need_cmd git
+    root="$NAAT_HOME/checkouts/$alias"
+    if [[ "$action" != run ]]; then
+        repo_lookup "$alias"
+        make_work
+        clone_external "$alias" "$WORK/checkout"
+        check_entry "$WORK/checkout" "$path"
+        if [[ "$action" == download ]]; then
+            save_checkout "$WORK/checkout" "$root" "$alias" "$force"
+        else
+            root="$WORK/checkout"
+        fi
+    fi
+    check_entry "$root" "$path"
+    if [[ "$action" == download ]]; then
+        info "Saved: $root/$path"
+        edit_tool "$root/$path" "$edit"
+    else
+        run_external "$root" "$path" "$@" || rc=$?
+        exit "$rc"
+    fi
+}
+
+edit_tool() {
+    local script="$1" edit="$2" ed
+    if (( edit )) && [[ -t 0 && -t 1 ]]; then
+        if ed="$(pick_editor)"; then
+            # shellcheck disable=SC2086  # the editor setting may carry arguments
+            $ed "$script" || warn "the editor exited with an error."
+        else
+            warn "no editor found (set one with: naat configure set editor nano)."
+        fi
+    fi
+}
+
 cmd_list() {
-    if [[ "${1:-}" == "local" || "${1:-}" == "--local" ]]; then
+    local alias=banyan rows=0 local_only=0
+    while (( $# )); do
+        case "$1" in
+            local|--local) local_only=1; shift ;;
+            --rows) rows=1; shift ;;
+            --source) (( $# >= 2 )) || usage_error "--source needs an alias."; alias="$2"; shift 2 ;;
+            --source=*) alias="${1#--source=}"; shift ;;
+            --ref) (( $# >= 2 )) || usage_error "--ref needs a value."; OPT_REF="$2"; shift 2 ;;
+            --ref=*) OPT_REF="${1#--ref=}"; shift ;;
+            *) usage_error "usage: naat list [local | --source NAME] [--ref REF] [--rows]" ;;
+        esac
+    done
+    if (( local_only )); then
+        [[ "$alias" == banyan ]] || usage_error "use 'naat list local' to see all saved tools."
         local d found=0 sd
+        if (( rows )); then printf 'naat-rows-v1\n'; fi
         sd="$(scripts_dir)"
         if [[ -d "$sd" ]]; then
             for d in "$sd"/*/; do
                 [[ -d "$d" ]] || continue
                 d="${d%/}"
                 [[ -f "$d/${d##*/}.sh" ]] || continue
-                printf '%-24s %s\n' "${d##*/}" "$d/${d##*/}.sh"; found=1
+                if (( rows )); then printf '%s\tSaved Banyan tool\t\n' "${d##*/}"
+                else printf '%-24s %s\n' "${d##*/}" "$d/${d##*/}.sh"; fi
+                found=1
             done
         fi
+        for d in "$NAAT_HOME/checkouts"/*; do
+            [[ -d "$d/.git" && ! -L "$d" ]] || continue
+            list_checkout "$d" "${d##*/}" "$rows"; found=1
+        done
         (( found )) || info "No downloaded tools in $sd"
         return 0
     fi
-    parse_ref_opts "$@"
+    if [[ "$alias" != banyan ]]; then
+        repo_lookup "$alias"
+        make_work
+        clone_external "$alias" "$WORK/checkout"
+        if (( rows )); then printf 'naat-rows-v1\n'; fi
+        list_checkout "$WORK/checkout" "$alias" "$rows"
+        return
+    fi
     load_tree
     local p shown=0
+    local -A summaries=() usages=()
+    if (( rows )); then
+        if grep -Fxq 'naat-tools.tsv' "$WORK/tree.txt"; then
+            download_file naat-tools.tsv "$WORK/tool-notes.tsv"
+            read_tool_notes "$WORK/tool-notes.tsv"
+        fi
+        printf 'naat-rows-v1\n'
+    fi
     while IFS= read -r p; do
         [[ "$p" == *.sh ]] || continue
-        printf '%-24s %s\n' "$(tool_name "$p")" "$p"; shown=1
+        if (( rows )); then printf '%s\t%s\t%s\n' "$p" "${summaries[$p]:-}" "${usages[$p]:-}"
+        else printf '%-24s %s\n' "$(tool_name "$p")" "$p"; fi
+        shown=1
     done < "$WORK/tree.txt"
     (( shown )) || info "No .sh tools found in ${CFG[owner]}/${CFG[tools_repo]} ($REF)."
     info "(${CFG[owner]}/${CFG[tools_repo]} @ $REF)"
-}
-
-ARGS=()
-parse_ref_opts() {   # extracts --ref R; the rest lands in ARGS
-    ARGS=()
-    while (( $# )); do
-        case "$1" in
-            --ref)   (( $# >= 2 )) || usage_error "--ref needs a value."; OPT_REF="$2"; shift 2 ;;
-            --ref=*) OPT_REF="${1#--ref=}"; shift ;;
-            *)       ARGS+=("$1"); shift ;;
-        esac
-    done
 }
 
 cmd_download() {
@@ -1307,6 +1648,10 @@ cmd_download() {
     done
     [[ -n "$name" ]] || usage_error "usage: naat download NAME [--no-edit] [--force] [--ref REF]"
 
+    if [[ "$name" == *:* && "$name" != banyan:* ]]; then
+        external_tool download "$name" "$edit" "$force"; return
+    fi
+    name="${name#banyan:}"
     local base dest sd script
     base="$(tool_name "$name")"
     sd="$(scripts_dir)"
@@ -1333,15 +1678,7 @@ cmd_download() {
     script="$dest/$base.sh"
     info "Saved: $script"
 
-    if (( edit )) && [[ -t 0 && -t 1 ]]; then
-        local ed
-        if ed="$(pick_editor)"; then
-            # shellcheck disable=SC2086  # the editor setting may carry arguments
-            $ed "$script" || warn "the editor exited with an error."
-        else
-            warn "no editor found (set one with: naat configure set editor nano)."
-        fi
-    fi
+    edit_tool "$script" "$edit"
     info "Run it with: naat run $base"
 }
 
@@ -1358,6 +1695,10 @@ cmd_execute() {
     (( $# >= 1 )) || usage_error "usage: naat execute [--ref REF] NAME [ARGS...]"
     local name="$1" base script rc=0
     shift
+    if [[ "$name" == *:* && "$name" != banyan:* ]]; then
+        external_tool execute "$name" 0 0 "$@"; return
+    fi
+    name="${name#banyan:}"
     base="$(tool_name "$name")"
 
     load_tree
@@ -1374,9 +1715,12 @@ cmd_execute() {
 
 cmd_run() {
     (( $# >= 1 )) || usage_error "usage: naat run NAME [ARGS...]"
-    local base script
-    base="$(tool_name "$1")"
+    local base script name="$1"
     shift
+    if [[ "$name" == *:* && "$name" != banyan:* ]]; then
+        external_tool run "$name" 0 0 "$@"; return
+    fi
+    base="$(tool_name "${name#banyan:}")"
     script="$(scripts_dir)/$base/$base.sh"
     [[ -f "$script" ]] || die "'$base' is not downloaded yet. Run: $SELF download $base   (or: $SELF execute $base)"
     chmod u+x "$script"
@@ -1413,7 +1757,7 @@ extract_remote_opts() {
                 ARGS+=("$1"); pos=$(( pos + 1 ))
                 if (( pos == 1 )); then
                     cmd="$1"
-                    case "$cmd" in host|hosts|env|vault) stop=1 ;; esac
+                    case "$cmd" in host|hosts|env|vault|repo) stop=1 ;; esac
                 elif (( pos == 2 )) && [[ "$cmd" == run || "$cmd" == execute || "$cmd" == exec ]]; then
                     stop=1
                 fi
@@ -1512,6 +1856,15 @@ cmd_host() {
             ;;
         list|ls)
             local n t p k d g any=0 all=0
+            if [[ "${1:-}" == --rows ]]; then
+                resolve_env
+                printf '%s\n' naat-rows-v1
+                while IFS='|' read -r n t p k; do
+                    valid_name "$n" && [[ "$t" != *[[:cntrl:]]* ]] || continue
+                    printf '%s\t%s\n' "$n" "$t"
+                done < <(hosts_lines "$ENVS_DIR/$GROUP")
+                return 0
+            fi
             [[ "${1:-}" == "--all" ]] && all=1
             if (( all )); then
                 for d in "$ENVS_DIR"/*/; do
@@ -1628,6 +1981,9 @@ echo "session=$f"'
             for k in owner naat_repo naat_branch tools_repo ref; do printf '%s=%s\n' "$k" "${CFG[$k]}"; done
             printf 'self=%s\n' "$self_hint$( (( R_SUDO )) && echo ' --sudo')"
             printf 'self_sudo=%s\n' "$self_hint --sudo"
+            if [[ -n "$SESSION_SOURCE" ]]; then
+                printf 'source_name=%s\nsource_url=%s\nsource_ref=%s\n' "$SESSION_SOURCE" "$SESSION_URL" "$SESSION_REF"
+            fi
             if [[ -n "$bundle_b64" ]];  then printf 'bundle=%s\n' "$bundle_b64"; fi
             if [[ -n "$payload_b64" ]]; then printf 'payload=%s\n' "$payload_b64"; fi
         } | "${SSH[@]}" -T "$H_TARGET" "bash -c $(printf '%q' "$probe") naat-probe $(printf '%q' "$REMOTE_PREFIX")"
@@ -1699,10 +2055,39 @@ rc=$?; rm -rf "$d"; exit $rc'
 }
 
 # remote_dispatch ARGS...  -> runs `naat ARGS` on the server; never returns.
+prepare_remote_source() {
+    # A saved "run" needs no definition, even after the alias is removed.
+    local cmd="$1" arg alias=""
+    shift
+    case "$cmd" in list|ls|execute|exec|download) ;; *) return 0 ;; esac
+    while (( $# )); do
+        arg="$1"; shift
+        case "$arg" in
+            --ref) (( $# )) || usage_error "--ref needs a value."; shift ;;
+            --source)
+                (( $# )) || usage_error "--source needs an alias."
+                if [[ "$cmd" == list || "$cmd" == ls ]]; then alias="$1"; fi
+                shift ;;
+            --source=*) if [[ "$cmd" == list || "$cmd" == ls ]]; then alias="${arg#*=}"; fi ;;
+            -*) ;;
+            *)
+                if [[ "$cmd" != list && "$cmd" != ls ]]; then
+                    [[ "$arg" != *:* ]] || alias="${arg%%:*}"
+                    break
+                fi ;;
+        esac
+    done
+    if [[ -n "$alias" && "$alias" != banyan ]]; then
+        repo_lookup "$alias"
+        SESSION_SOURCE="$alias"; SESSION_URL="${REPO_URLS[$alias]}"; SESSION_REF="${REPO_REFS[$alias]}"
+    fi
+}
+
 remote_dispatch() {
     local cmd="${1:-}" tflag="-T" rc=0 remote_cmd sudo_pfx=""
     case "$cmd" in
-        ""|help|--help|-h) usage; exit 0 ;;
+        "") usage; exit 0 ;;
+        help|--help|-h) shift; usage "$@"; exit 0 ;;
         host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
             usage_error "'naat $cmd' works on this machine (central); do not combine it with --host." ;;
         configure)
@@ -1710,6 +2095,7 @@ remote_dispatch() {
         purge) R_NOBUNDLE=1 ;;
     esac
     require_phrase
+    prepare_remote_source "$@"
     remote_connect
     trap 'remote_close; cleanup' EXIT
     info "naat: [$GROUP] running on $RM_LABEL$( (( R_SUDO )) && echo ' as root (sudo)')"
@@ -1747,6 +2133,9 @@ load_session() {
             group)     GROUP="$val" ;;
             self)      SELF="$val" ;;
             self_sudo) SELF_SUDO="$val" ;;
+            source_name) SESSION_SOURCE="$val" ;;
+            source_url) SESSION_URL="$val" ;;
+            source_ref) SESSION_REF="$val" ;;
             bundle)    bundle_b64="$val" ;;
             payload)   payload_b64="$val" ;;
         esac
@@ -2335,15 +2724,24 @@ env_import_current() {
 
 env_list() {
     local d g act n desc any=0
+    local rows=0
+    if [[ "${1:-}" == --rows ]]; then rows=1; printf '%s\n' naat-rows-v1; fi
     act="$(active_env)"
     for d in "$ENVS_DIR"/*/; do
         [[ -f "${d}env.conf" ]] || continue
         g="${d%/}"; g="${g##*/}"
+        if (( rows )); then
+            valid_name "$g" || continue
+            desc="$(conf_get description "${d}env.conf")"
+            printf '%s\t%s\n' "$g" "${desc//[[:cntrl:]]/ }"
+            continue
+        fi
         n="$(hosts_lines "${d%/}" | wc -l)"
         desc="$(conf_get description "${d}env.conf")"
         printf '%s %-22s %2d server(s)  %s\n' "$([[ "$g" == "$act" ]] && echo '*' || echo ' ')" "$g" "$n" "$desc"
         any=1
     done
+    (( rows )) && return 0
     if (( any )); then
         if [[ -n "$act" ]]; then info "(* = active group$([[ -n "${OPT_ENV:-${NAAT_ENV:-}}" ]] && echo ', chosen by --env / NAAT_ENV'))"
         else info "(no active group; choose one: naat env use NAME)"; fi
@@ -2496,7 +2894,7 @@ cmd_env() {
     (( $# )) && shift
     case "$sub" in
         new)            env_new "$@" ;;
-        list|ls)        env_list ;;
+        list|ls)        env_list "$@" ;;
         use)            env_use "$@" ;;
         show)           env_show "$@" ;;
         check)          env_check "$@" ;;
@@ -3012,20 +3410,74 @@ env_remove_remote() {
     info "Group '$1' removed from S3."
 }
 
-usage() {
+# Static command descriptions live with the CLI. The optional UI reads these
+# records without connecting to a server or depending on the text layout.
+command_catalog() {
+    cat <<'COMMANDS'
+list	Tools	List scripts available from a repository	list [--source NAME] [--ref REF]
+list local	Tools	Show saved tools on this machine	list local
+download	Tools	Save a tool for editing and reuse	download NAME [--no-edit] [--force] [--ref REF]
+execute	Tools	Fetch and run a temporary copy	execute [--ref REF] NAME [ARGS...]
+run	Tools	Run a saved copy and pass arguments through	run NAME [ARGS...]
+repo list	Repositories	Show repository names and where they are defined	repo list
+repo show	Repositories	Inspect a repository registration	repo show NAME
+repo add	Repositories	Register a Git repository on this machine	repo add NAME URL [--ref REF]
+repo set	Repositories	Change a repository registration	repo set NAME URL [--ref REF]
+repo remove	Repositories	Remove a registration and keep downloaded files	repo remove NAME
+repo reset	Repositories	Forget a local override or removal and follow the shared definition	repo reset NAME
+repo sync	Repositories	Refresh shared repository definitions from Banyan	repo sync
+configure	Setup	Enter the central master phrase or the enrolled server's group phrase	configure
+configure list	Setup	Review configuration on this machine	configure list
+configure aws	Setup	Install the group's AWS credentials	configure aws [--force]
+configure github	Setup	Install Git credentials and prepare configured code folders	configure github [--force]
+configure get	Setup	Read one non-secret setting	configure get KEY
+configure set	Setup	Change a non-secret configuration setting	configure set KEY VALUE
+enroll	Setup	Enroll this machine in a group using the master phrase	enroll GROUP
+purge	Setup	Review and remove NAAT data on this machine	purge [--keep-credentials] [--yes]
+env list	Environments	List the groups on central	env list
+env new	Environments	Create a group and its configuration templates	env new NAME [--import-current]
+env use	Environments	Save the active group on central	env use NAME
+env show	Environments	Show the selected group and its settings	env show [NAME]
+env check	Environments	Validate the group's configuration	env check [NAME]
+env status	Environments	Compare group files with the S3 vault	env status [NAME]
+env push	Environments	Upload group changes to the vault	env push [NAME|--all]
+env pull	Environments	Download group changes from the vault	env pull [NAME|--all]
+env remove	Environments	Remove a group from this machine	env remove NAME
+env remove-remote	Environments	Remove a group from the S3 vault	env remove-remote NAME
+host list	Servers	List the group's registered servers	host list [--all]
+host add	Servers	Register or update an SSH target	host add NAME USER@ADDRESS [--key FILE] [--port N]
+host remove	Servers	Remove a server from inventory	host remove NAME
+host test	Servers	Check SSH access to a registered server	host test NAME
+vault set-key	Vault	Enter and encrypt the vault key on central	vault set-key [--bucket NAME] [--region REGION] [--repo DIR]
+vault configure	Vault	Fetch and test the S3 vault settings	vault configure
+update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--repo DIR]
+change-phrase	Vault	Change the central master phrase	change-phrase
+sync-token	Vault	Refresh the encrypted Banyan token	sync-token
+version	Other	Display the installed CLI version	version
+help	Other	Browse commands or read help for one command	help [COMMAND [SUBCOMMAND]]
+COMMANDS
+}
+
+overview() {
     cat <<EOF
 naat $NAAT_VERSION - toolbox CLI for the tools stored in ${CFG[owner]}/${CFG[tools_repo]}
 
 Usage: naat [--env GROUP] [--host SERVER [--sudo]] <command> [arguments]
 
 Tools (here, or on a server with --host)
-  list [--ref REF]              Tools available in banyan
+  list [--source NAME] [--ref REF]  Tools available in Banyan or another Git repository
   list local                    Tools already downloaded
   download NAME [--no-edit] [--force] [--ref REF]
                                 Download a tool and open it in an editor
   execute [--ref REF] NAME [ARGS...]
                                 Temporary download, run, then remove
   run NAME [ARGS...]            Run a tool that was already downloaded
+
+Repositories (local registrations and shared Banyan definitions)
+  repo list | show NAME | sync
+  repo add NAME URL [--ref REF] | set NAME URL [--ref REF] | remove NAME
+  repo reset NAME               Forget a local override or removal marker
+  NAME:path/to/tool.sh          Run or download a tool from the named source
 
 Setting a machine up
   configure                     Enter the phrase: the MASTER phrase on central,
@@ -3067,7 +3519,8 @@ Vault and phrases (central)
   sync-token                    Re-download the locked banyan token
 
 Other
-  version, help
+  version, help [COMMAND]       Version, overview and contextual help
+  naat-ui                       Optional searchable frontend (separate executable)
 
 ref: 'auto' (default) uses the latest GitHub Release of banyan, or the default
 branch when there is no release yet; 'latest' requires a release; anything
@@ -3075,6 +3528,22 @@ else is a branch or tag name.
 
 Files: $NAAT_HOME/  (config, envs/GROUP/..., scripts/)
 EOF
+}
+
+usage() {
+    if (( $# == 0 )); then overview; return; fi
+    if [[ "$1" == --rows ]]; then
+        printf '%s\n' naat-rows-v1
+        command_catalog
+        return
+    fi
+    local topic="$*" id category summary syntax found=0
+    while IFS=$'\t' read -r id category summary syntax; do
+        [[ "$id" == "$topic" || "$id" == "$topic "* ]] || continue
+        printf '  %-47s %s\n' "$syntax" "$summary"
+        found=1
+    done < <(command_catalog)
+    (( found )) || usage_error "unknown help topic: $topic"
 }
 
 main() {
@@ -3113,6 +3582,7 @@ main() {
     fi
     case "$cmd" in
         configure)                         cmd_configure "$@" ;;
+        repo)                              cmd_repo "$@" ;;
         update-banyan-token|update-token)  cmd_update_token "$@" ;;
         sync-token)                        cmd_sync_token "$@" ;;
         change-phrase)                     cmd_change_phrase "$@" ;;
@@ -3126,7 +3596,7 @@ main() {
         execute|exec)                      cmd_execute "$@" ;;
         run)                               cmd_run "$@" ;;
         version|--version|-V)              echo "naat $NAAT_VERSION" ;;
-        help|--help|-h)                    usage ;;
+        help|--help|-h)                    usage "$@" ;;
         *)                                 usage_error "unknown command: $cmd" ;;
     esac
 }
