@@ -78,7 +78,7 @@ if [[ ! -d "$HOME/.ssh" ]]; then mkdir -m 700 "$HOME/.ssh"; created_ssh=1; fi
 if [[ -f "$auth" ]]; then cp -p "$auth" "$scratch/original"; fi
 changed=1
 {
-    printf '\nfrom="127.0.0.1",restrict,command="%s" %s\n' "$scratch/remote-login" "$(cat "$group/keys/login.pub")"
+    printf '\nfrom="127.0.0.1",restrict,pty,command="%s" %s\n' "$scratch/remote-login" "$(cat "$group/keys/login.pub")"
     printf 'from="127.0.0.1",restrict,command="git-upload-pack %s" %s\n' "$repo" "$(cat "$scratch/deploy.pub")"
 } >> "$auth"
 
@@ -107,6 +107,9 @@ printf 'saved edit\n' > "$checkout/tools/message"
 remote download --no-edit private:tools/logger.sh
 naat repo remove private
 expect_fixture 'saved edit' run private:tools/logger.sh 'two words' --host
+
+python3 "$project/tests/ui_pty.py" --remote-history "$project/bin/naat-ui"
+[[ ! -e "$remote_home/history.tsv" ]]
 
 # A second central has its own synthetic login and host group, but has never
 # registered a source or synchronized a cache. Its first qualified execution

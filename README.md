@@ -177,6 +177,18 @@ Search normally to match names and descriptions. Start with a slash to search on
 
 Rerun the UI installer to update it. Identical files are reused. Modified or unmanaged destinations are preserved and named in the diagnostic. To remove the UI, run `sudo bash ./install-naat-ui.sh --uninstall` with the same prefix. The installer owns its launcher and private picker and leaves base NAAT and user data in place.
 
+### Review UI command history
+
+The UI appends confirmed commands to one file on the machine running the UI, `history.tsv` in `NAAT_HOME` (normally `$HOME/.naat`). Its tab-separated columns contain the server, UTC timestamp, exit status, and a command summary. `(local)` identifies commands executed on this machine. The summary omits free-form arguments and prompt answers. Menu navigation and reading history create no entries. Bash history and `HISTFILE` are independent of this feature.
+
+```bash
+naat hst                # all recorded UI commands
+naat hst --web1server   # only this server, matched exactly
+naat hst -local         # only commands executed locally
+```
+
+Interactive terminals use less when available. Pipe or redirect the command to read the TSV directly.
+
 ## Automation
 
 Everything works without a terminal:

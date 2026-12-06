@@ -229,7 +229,7 @@ perform() {
     prefix=("${context[@]}")
     local target="this machine" env_scope="not used" repo_scope="not used"
     case "${words[0]}" in
-        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help|docs) ;;
+        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help|docs|hst) ;;
         *)
             if [[ -n "$host" ]]; then
                 prefix+=(--host "$host")
@@ -282,7 +282,7 @@ perform() {
     preview "${prefix[@]}" "${words[@]}" "${args[@]}"
     read -r -p 'Run this command? [y/N] ' line || return
     [[ "$line" == [yY] || "${line,,}" == yes ]] || return
-    "${cli[@]}" "${prefix[@]}" "${words[@]}" "${args[@]}" || rc=$?
+    "${cli[@]}" --ui-action "$command" "${prefix[@]}" "${words[@]}" "${args[@]}" || rc=$?
     if (( rc == 0 )) && [[ "$registration" == "$source_name" ]]; then
         case "$id" in
             'repo set') tools="" ;;

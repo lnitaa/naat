@@ -34,7 +34,7 @@
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.9.2"
+NAAT_VERSION="0.9.3"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -106,6 +106,9 @@ PROMPT_INTERACTIVE=1
 TOKEN_REFRESHED=0
 HTTP_CODE=""
 OPT_REF=""
+UI_ACTION=""  # Present only in the one CLI process launched after UI confirmation.
+UI_HISTORY_SERVER=""
+UI_HISTORY_COMMAND=""
 
 # ----------------------------------------------------------------------------
 # helpers
@@ -121,6 +124,57 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Only retain the fixed menu command and, for tool operations, its name.
+# Never pass arbitrary script arguments, paths to keys, refs or prompts to disk.
+prepare_ui_history() {
+    local server="$1" group="$2" tool=""
+    shift 2
+    [[ -n "$UI_ACTION" && "$UI_ACTION" != hst ]] || return 0
+    [[ "$server" != *[[:cntrl:]]* ]] || return 0
+    local -a words=(naat) action_words
+    if valid_name "$group"; then words+=(--env "$group"); fi
+    if [[ "$server" != '(local)' && "$UI_ACTION" != 'host test' ]]; then
+        words+=(--host "$server")
+        (( ! R_SUDO )) || words+=(--sudo)
+    fi
+    read -r -a action_words <<< "$UI_ACTION"
+    words+=("${action_words[@]}")
+    case "$UI_ACTION" in
+        'host test') words+=("$server") ;;
+        download|run|execute)
+            shift  # CLI verb
+            while (( $# )); do
+                case "$1" in
+                    --ref) (( $# > 1 )) || break; shift 2 ;;
+                    --ref=*|--no-edit|--force|-f|--) shift ;;
+                    -*) break ;;
+                    *) tool="$1"; break ;;
+                esac
+            done
+            # Exclude URLs, control characters, and values outside tool-name syntax.
+            if [[ "$tool" != *//* && "$tool" =~ ^([[:alnum:]_.-]+:)?[[:alnum:]_.][[:alnum:]_./\ -]*$ ]]; then
+                words+=("$tool")
+            fi ;;
+    esac
+    UI_HISTORY_SERVER="$server"
+    printf -v UI_HISTORY_COMMAND '%q ' "${words[@]}"
+}
+
+append_ui_history() (
+    local status="$1" file="$NAAT_HOME/history.tsv" now
+    [[ -n "$UI_HISTORY_SERVER" ]] || return 0
+    [[ "$UI_ACTION" != purge || -d "$NAAT_HOME" ]] || return 0
+    umask 077
+    mkdir -p -- "$NAAT_HOME" || return 1
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+    exec 8>>"$file" || return 1
+    flock -x 8 || return 1
+    chmod 600 -- "$file" || return 1
+    if [[ ! -s "$file" ]]; then printf 'server\tutc_time\texit\tcommand\n' >&8 || return 1; fi
+    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || return 1
+    printf '%s\t%s\t%d\t%s\n' "$UI_HISTORY_SERVER" "$now" "$status" "${UI_HISTORY_COMMAND% }" >&8
+)
 
 make_work() {
     [[ -n "$WORK" ]] && return 0
@@ -1728,7 +1782,7 @@ cmd_run() {
     script="$(scripts_dir)/$base/$base.sh"
     [[ -f "$script" ]] || die "'$base' is not downloaded yet. Run: $SELF download $base   (or: $SELF execute $base)"
     chmod u+x "$script"
-    exec "$script" "$@"
+    if [[ -n "$UI_ACTION" ]]; then "$script" "$@"; else exec "$script" "$@"; fi
 }
 
 # ============================================================================
@@ -1761,7 +1815,7 @@ extract_remote_opts() {
                 ARGS+=("$1"); pos=$(( pos + 1 ))
                 if (( pos == 1 )); then
                     cmd="$1"
-                    case "$cmd" in host|hosts|env|vault|repo) stop=1 ;; esac
+                    case "$cmd" in host|hosts|env|vault|repo|hst) stop=1 ;; esac
                 elif (( pos == 2 )) && [[ "$cmd" == run || "$cmd" == execute || "$cmd" == exec ]]; then
                     stop=1
                 fi
@@ -1904,6 +1958,7 @@ cmd_host() {
             R_HOST="$1"; R_NOBUNDLE=1
             require_phrase
             remote_connect
+            if [[ -n "$UI_ACTION" ]]; then prepare_ui_history "$H_NAME" "$GROUP"; fi
             info "Connection OK: $H_TARGET ($RM_ARCH)  [group $GROUP]"
             if [[ -n "$RM_VERSION" ]]; then info "naat on the server: $RM_VERSION"
             else info "naat on the server: not installed yet (it is installed automatically on first use)"; fi
@@ -2098,6 +2153,7 @@ remote_dispatch() {
     case "$cmd" in
         "") usage; exit 0 ;;
         help|--help|-h) shift; usage "$@"; exit 0 ;;
+        hst) usage_error "UI history is on this machine. Use: naat hst --SERVER" ;;
         docs) shift; cmd_docs "$@"; exit 0 ;;
         host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
             usage_error "'naat $cmd' works on this machine (central); do not combine it with --host." ;;
@@ -2122,6 +2178,10 @@ remote_dispatch() {
     remote_cmd="$sudo_pfx$(printf '%q ' "$REMOTE_PREFIX/bin/naat" --remote-session "$RM_SESSION" "$@")"
     remote_cmd+="; rc=\$?; rm -f $(printf '%q' "$RM_SESSION"); exit \$rc"
     "${SSH[@]}" "$tflag" "$H_TARGET" "bash -c $(printf '%q' "$remote_cmd")" || rc=$?
+    if [[ -n "$UI_ACTION" ]]; then
+        prepare_ui_history "$H_NAME" "$GROUP" "$@"
+        append_ui_history "$rc" || warn "could not append UI history."
+    fi
     # 255 = ssh itself failed: the remote may not have removed the session file,
     # so leave it to remote_close (EXIT trap) to try once more.
     (( rc == 255 )) || RM_SESSION=""
@@ -2403,6 +2463,40 @@ doc_viewer() {
         fi
     done
     return 1
+}
+
+history_for_target() {
+    # String prefixes keep numeric aliases such as 01 distinct from 1.
+    NAAT_HISTORY_TARGET="$1" awk -F '\t' 'NR == 1 || ("@" $1) == ("@" ENVIRON["NAAT_HISTORY_TARGET"])' "$2"
+}
+
+cmd_hst() {
+    local file="$NAAT_HOME/history.tsv" target="" pager="" self
+    (( $# <= 1 )) || usage_error "usage: naat hst [--SERVER | -local]"
+    case "${1-}" in
+        '') (( $# == 0 )) || usage_error "empty history filter" ;;
+        -local) target='(local)' ;;
+        --*) target="${1#--}"
+             [[ -n "$target" && "$target" != '(local)' && "$target" != *[[:cntrl:]]* ]] ||
+                 usage_error "expected a server name after --" ;;
+        *) usage_error "usage: naat hst [--SERVER | -local]" ;;
+    esac
+    if [[ ! -e "$file" && ! -L "$file" ]]; then
+        info "No NAAT UI history recorded yet."
+        return
+    fi
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || die "cannot read history file: $file"
+    if [[ -t 0 && -t 1 ]]; then
+        self="$(readlink -f "${BASH_SOURCE[0]}")"
+        pager="$(doc_viewer less "${self%/bin/*}/lib/naat")" || pager=""
+    fi
+    if [[ -n "$target" ]]; then
+        if [[ -z "$pager" ]]; then history_for_target "$target" "$file"; return; fi
+        make_work
+        history_for_target "$target" "$file" > "$WORK/history.tsv"
+        file="$WORK/history.tsv"
+    fi
+    if [[ -n "$pager" ]]; then "$pager" -- "$file"; else cat -- "$file"; fi
 }
 
 cmd_docs() {
@@ -3509,6 +3603,7 @@ vault configure	Vault	Fetch and test the S3 vault settings	vault configure
 update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--repo DIR]
 change-phrase	Vault	Change the central master phrase	change-phrase
 sync-token	Vault	Refresh the encrypted Banyan token	sync-token
+hst	Other	Review command history from the NAAT UI	hst [--SERVER | -local]
 docs	Other	Read the offline NAAT user guide	docs
 ui	Other	Open the optional searchable terminal interface	ui [--help]
 version	Other	Display the installed CLI version	version
@@ -3578,6 +3673,7 @@ Vault and phrases (central)
 
 Other
   version, help [COMMAND]       Version, overview and contextual help
+  hst [--SERVER | -local]       Review all UI history, one server, or local commands
   docs                          Read the offline user guide
   ui                            Open the optional searchable interface (also: naat-ui)
 
@@ -3607,6 +3703,12 @@ usage() {
 
 main() {
     local session=""
+    if [[ "${1:-}" == --ui-action ]]; then
+        (( $# >= 3 )) || usage_error "--ui-action is internal."
+        # Accept only a known menu action, never user-entered argument text.
+        if ! command_catalog | cut -f1 | grep -Fx -- "$2" >/dev/null; then usage_error "unknown UI action."; fi
+        UI_ACTION="$2"; shift 2
+    fi
     if [[ "${1:-}" == "--remote-session" ]]; then
         (( $# >= 2 )) || usage_error "--remote-session is internal."
         session="$2"; shift 2
@@ -3643,6 +3745,10 @@ main() {
         remote_dispatch "$@"
     fi
 
+    if [[ -n "$UI_ACTION" && "$UI_ACTION" != hst && "$REMOTE_SESSION" == 0 ]]; then
+        if [[ "$UI_ACTION" != 'host test' ]]; then prepare_ui_history '(local)' "$OPT_ENV" "$@"; fi
+        trap 'append_ui_history "$?" || warn "could not append UI history."; cleanup' EXIT
+    fi
     (( $# )) && shift
     if (( REMOTE_SESSION )); then
         case "$cmd" in
@@ -3666,6 +3772,7 @@ main() {
         execute|exec)                      cmd_execute "$@" ;;
         run)                               cmd_run "$@" ;;
         version|--version|-V)              echo "naat $NAAT_VERSION" ;;
+        hst)                               cmd_hst "$@" ;;
         docs)                              cmd_docs "$@" ;;
         help|--help|-h)                    usage "$@" ;;
         *)                                 usage_error "unknown command: $cmd" ;;

@@ -2,6 +2,7 @@
 
 Usage: python3 tests/ui_pty.py /path/to/prefix/bin/naat-ui (or bin/naat for "naat ui")
 """
+from contextlib import contextmanager
 import errno
 import fcntl
 import os
@@ -114,25 +115,102 @@ def run_tool(terminal, saved):
     terminal.send(b"\r")
 
 
+@contextmanager
+def ui_session(launcher, env):
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+        args = [str(launcher), "ui"] if launcher.name == "naat" else [str(launcher)]
+        os.execvpe("bash", ["bash", *args], env)
+
+    terminal = Terminal(fd)
+    try:
+        yield terminal
+        terminal.expect(rb"Search commands(?: and scripts)? >")
+        terminal.send(b"\x1b")  # Cancel the main picker and exit.
+        for _ in range(100):
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                pid = 0
+                assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"UI exit status {status}"
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("UI did not exit after Esc")
+    finally:
+        os.close(fd)
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+
+
+def history_rows(cli, env, *flags):
+    result = subprocess.check_output(["bash", str(cli), "hst", *flags], env=env, text=True)
+    header, *lines = result.splitlines()
+    assert header == "server\tutc_time\texit\tcommand", header
+    rows = [line.split("\t") for line in lines]
+    for row in rows:
+        assert len(row) == 4 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row[1]), row
+    return rows
+
+
+def test_remote_history(launcher):
+    # Called by remote-fixture.sh after a saved tool and real SSH target are ready.
+    env = dict(os.environ, NAAT_ENV="lab", TERM="xterm-256color")
+    history = Path(env["NAAT_HOME"], "history.tsv")
+    assert not history.exists(), "ordinary CLI commands should not create UI history"
+    with ui_session(launcher, env) as terminal:
+        terminal.choose(rb"^[Menu]\ Change\ target")
+        terminal.choose(b"^loop", prompt=rb"host >")
+        terminal.choose(b"/run$")
+        for arg in [b"private:tools/logger.sh", b"test-sensitive-value", b""]:
+            terminal.expect(rb"Argument \(empty to finish\):")
+            terminal.send(arg + b"\r")
+        terminal.expect(rb"Run this command\?")
+        terminal.send(b"y\r")
+        terminal.expect(rb"sibling=<saved edit>", timeout=30)
+        terminal.expect(rb"Last command: run .*exit 23")
+        terminal.expect(rb"Press Enter to continue")
+        terminal.send(b"\r")
+        # This command stays on central even though the UI still displays the remote target.
+        terminal.choose(b"/env list$")
+        terminal.expect(rb"Target: this machine")
+        terminal.expect(rb"Run this command\?")
+        terminal.send(b"y\r")
+        terminal.expect(rb"Last command: env list .*exit 0")
+        terminal.expect(rb"Press Enter to continue")
+        terminal.send(b"\r")
+    cli = launcher.with_name("naat")
+    rows = history_rows(cli, env)
+    assert [row[0] for row in rows] == ["loop", "(local)"], rows
+    assert rows[0][2] == "23" and "--host loop" in rows[0][3] and "--env lab" in rows[0][3], rows
+    assert "run private:tools/logger.sh" in rows[0][3] and "env list" in rows[1][3], rows
+    assert rows[:1] == history_rows(cli, env, "--loop")
+    assert not history_rows(cli, env, "--loo")
+    assert rows[1:] == history_rows(cli, env, "-local")
+    assert rows == history_rows(cli, env), "viewing the history added a record"
+    assert "test-sensitive-value" not in history.read_text()
+    assert history.stat().st_mode & 0o777 == 0o600
+
+
 def test_ui(launcher):
     with tempfile.TemporaryDirectory(prefix="naat-ui-pty-") as home:
         env = {"HOME": home, "NAAT_HOME": f"{home}/.naat", "TERM": "xterm-256color",
                "LC_ALL": "C.UTF-8", "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file"}
+        bash_history = Path(home, ".bash_history")
+        bash_history.write_text("original shell history\n")
+        env["HISTFILE"] = str(bash_history)
         prepare_source(launcher.with_name("naat"), env)
         group = Path(env["NAAT_HOME"], "envs", "lab")
         group.mkdir(parents=True)
         (group / "env.conf").write_text("description = Test group\n")
         (group / "hosts.conf").write_text("web1 | tester@example.invalid | 22 |\n")
         Path(env["NAAT_HOME"], "current-env").write_text("lab\n")
-        pid, fd = pty.fork()
-        if pid == 0:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-            args = [str(launcher), "ui"] if launcher.name == "naat" else [str(launcher)]
-            os.execve(launcher, args, env)
-
-        terminal = Terminal(fd)
-        try:
+        with ui_session(launcher, env) as terminal:
             terminal.expect(rb"\[Menu\] Browse tools")
             terminal.send(rb"^[Menu]\ Change\ environment")
             terminal.expect(rb"\b1/\d+")
@@ -187,28 +265,33 @@ def test_ui(launcher):
             terminal.expect(rb"Last command: docs .*exit 0")
             terminal.expect(rb"Press Enter to continue")
             terminal.send(b"\r")
-            terminal.expect(rb"Search commands(?: and scripts)? >")
-            terminal.send(b"\x1b")  # Cancel the main picker and exit.
-            for _ in range(100):
-                done, status = os.waitpid(pid, os.WNOHANG)
-                if done:
-                    pid = 0
-                    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"UI exit status {status}"
-                    break
-                time.sleep(0.05)
-            else:
-                raise AssertionError("UI did not exit after Esc")
-        finally:
-            os.close(fd)
-            if pid:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(pid, 0)
+            terminal.choose(b"/hst$")
+            terminal.expect(rb"Target: this machine")
+            terminal.expect(rb"Argument \(empty to finish\):")
+            terminal.send(b"-local\r")
+            terminal.expect(rb"Argument \(empty to finish\):")
+            terminal.send(b"\r")
+            terminal.expect(rb"Run this command\?")
+            terminal.send(b"y\r")
+            terminal.expect(rb"utc_time")
+            terminal.send(b"q")
+            terminal.expect(rb"Last command: hst .*exit 0")
+            terminal.expect(rb"Press Enter to continue")
+            terminal.send(b"\r")
+
+        rows = history_rows(launcher.with_name("naat"), env)
+        assert [row[0] for row in rows] == ["(local)"] * 4, rows
+        assert [row[2] for row in rows] == ["0", "7", "7", "0"], rows
+        for row, command in zip(rows, ["version", "execute demo:hello.sh", "run demo:hello.sh", "docs"]):
+            assert command in row[3] and "round trip" not in row[3], row
+        assert bash_history.read_text() == "original shell history\n"
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--remote-history":
+        test_remote_history(Path(sys.argv[2]).resolve(strict=True))
+        print("PASS: UI command history through loopback SSH and exact hst filters")
+        sys.exit(0)
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     test_ui(Path(sys.argv[1]).resolve(strict=True))
