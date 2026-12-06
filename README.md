@@ -31,7 +31,11 @@ Run `naat docs` in the terminal or select `docs` in `naat ui` to open the README
 
 In an interactive terminal, NAAT renders the guide with Glow when available, falls back to less, and finally prints it with cat. Redirecting `naat docs` writes the original Markdown. The installer reuses working system viewers and can install private copies from the NAAT checkout during an offline install.
 
+Open this README in the GitHub repository to view the linked Mermaid diagrams. Start with the [command tree](docs/diagrams/command-tree.md) for an overview of the CLI.
+
 ## How it is organized
+
+See the [functional architecture](docs/diagrams/functional-architecture.md) for how the CLI, terminal UI, repositories, vault and managed servers work together.
 
 - **Central**: your Linux/WSL machine. It holds the **master phrase** and a
   folder per **group** of servers (`~/.naat/envs/GROUP/`).
@@ -46,6 +50,8 @@ The full design, the AWS setup and the migration from 0.7 are in the private
 `banyan` repository: `docs/naat-environments-spec.md`.
 
 ## Central: first time
+
+Follow the [central setup workflow](docs/diagrams/user-workflows.md#set-up-central-and-select-a-group) to restore an existing group or create a new one.
 
     naat configure                        # the MASTER phrase
     naat vault configure                  # checks the S3 vault (needs the AWS CLI)
@@ -72,6 +78,7 @@ Creating a group:
 ## Servers
 
 Everything is done from central, over SSH; naat installs itself on the server.
+The [remote execution sequence](docs/diagrams/remote-execution.md) shows what central sends, where the script runs and where the result is recorded.
 
     naat --host web1 configure            # enroll: AWS keys, git login, code folders of the group
     naat --host web1 list
@@ -115,6 +122,8 @@ access alone. `--keep-credentials` leaves the AWS keys and git login in place.
 
 ## Tools
 
+Use the [tool command decision tree](docs/diagrams/decision-trees.md#choose-a-tool-command) to choose between listing, downloading, running a saved copy and executing a temporary copy.
+
 - **A tool = a `.sh` file in banyan**, addressed by its file name without `.sh`.
   If two tools share a name, use the path: `naat download backup_restore/server_to_s3/s3_restore`.
 - The script is downloaded **together with everything in its folder**, so
@@ -131,6 +140,8 @@ access alone. `--keep-credentials` leaves the AWS keys and git login in place.
 ## Named Git repositories
 
 NAAT 0.9 supports public HTTPS and private HTTPS or SSH Git repositories in addition to the existing Banyan toolbox. A local public repository registration needs only Git and the clone URL. To use a private source, configure Git access in the account that will fetch it. Use ordinary clone URLs without embedded credentials.
+
+See the [named repository workflow](docs/diagrams/user-workflows.md#use-a-named-git-repository) and the [repository command decision tree](docs/diagrams/decision-trees.md#choose-a-repository-command).
 
 ```bash
 naat repo add ops https://git.example.org/team/tools.git --ref stable
@@ -174,6 +185,8 @@ naat-ui
 The installer reads the checkout directly, including the matching Linux amd64 or arm64 `fzf` executable. Its binaries, pinned upstream source, license and checksums ship in [vendor/fzf](vendor/fzf/README.md). For a custom prefix set `NAAT_PREFIX` as with the base installer. To install using source files in another location, set `NAAT_SOURCE_DIR`. The managed servers only need the base CLI.
 
 Search normally to match names and descriptions. Start with a slash to search only full command and loaded script names. For example, `/repo set` includes the subcommand. Clear the slash to return to normal search. Select a result to see its syntax and execution context. Entries labeled **[Menu]** control the interface. Open **[Menu] Browse tools** to load scripts from the selected source, then search for an operation such as `remote desktop`. Choose the environment and host for the action, review the arguments and run the displayed command. Input, editors and live output use the same terminal as the CLI. Press Esc to return. `naat help execute` also gives command-specific help without the UI.
+
+Follow the [terminal UI workflow](docs/diagrams/user-workflows.md#find-and-run-a-tool-in-the-terminal-ui) to find a script, choose a target and review the command before running it.
 
 Rerun the UI installer to update it. Identical files are reused. Modified or unmanaged destinations are preserved and named in the diagnostic. To remove the UI, run `sudo bash ./install-naat-ui.sh --uninstall` with the same prefix. The installer owns its launcher and private picker and leaves base NAAT and user data in place.
 
@@ -230,3 +243,5 @@ stderr, data (`list`, `configure get`) to stdout. `NAAT_HOME` relocates `~/.naat
 Encryption is [age](https://age-encryption.org) v1.3.2 in passphrase mode; the
 executables **and** their source are kept in `vendor/age/` (see its README) so
 nothing has to be downloaded from elsewhere.
+
+Update the relevant diagrams in `docs/diagrams/` when commands, workflows or the components users interact with change. Check the command tree against `bin/naat` and the terminal workflow against `bin/naat-ui`.
