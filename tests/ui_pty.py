@@ -1,6 +1,6 @@
 """Drive the installed NAAT UI and its bundled fzf in a Linux pseudo-terminal.
 
-Usage: python3 tests/ui_pty.py /path/to/prefix/bin/naat-ui
+Usage: python3 tests/ui_pty.py /path/to/prefix/bin/naat-ui (or bin/naat for "naat ui")
 """
 import errno
 import fcntl
@@ -114,7 +114,8 @@ def test_ui(launcher):
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-            os.execve(launcher, [str(launcher)], env)
+            args = [str(launcher), "ui"] if launcher.name == "naat" else [str(launcher)]
+            os.execve(launcher, args, env)
 
         terminal = Terminal(fd)
         try:

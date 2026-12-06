@@ -149,7 +149,14 @@ Banyan can publish a root-level `naat-repos.tsv`. Each non-comment row contains 
 
 ## Optional terminal interface
 
-Install the UI on the operator machine from a NAAT checkout:
+Install or update both the CLI and its optional UI on the operator machine:
+
+```bash
+curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui
+naat ui
+```
+
+Run `naat ui` as your normal user. The `--ui` argument goes after `bash -s --` so Bash passes it to the installer. Omit it for the usual base installation. For a fully offline installation from a checkout, run `sudo bash ./install-banyan.sh --ui`. The standalone installer also works with an existing base CLI:
 
 ```bash
 sudo bash ./install-naat-ui.sh

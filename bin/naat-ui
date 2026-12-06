@@ -135,6 +135,7 @@ make_menu() {
         done <<< "$tools"
     fi
     while IFS=$'\t' read -r id section summary syntax; do
+        [[ "$id" != ui ]] || continue  # Already inside the UI.
         printf 'cmd\t%s\t%s\t%s · %s\t%s\n' "$id" "$id" "$section" "$summary" "$syntax"
     done <<< "$commands"
 }

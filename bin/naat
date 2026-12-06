@@ -34,7 +34,7 @@
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.9.0"
+NAAT_VERSION="0.9.1"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -3453,6 +3453,7 @@ vault configure	Vault	Fetch and test the S3 vault settings	vault configure
 update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--repo DIR]
 change-phrase	Vault	Change the central master phrase	change-phrase
 sync-token	Vault	Refresh the encrypted Banyan token	sync-token
+ui	Other	Open the optional searchable terminal interface	ui [--help]
 version	Other	Display the installed CLI version	version
 help	Other	Browse commands or read help for one command	help [COMMAND [SUBCOMMAND]]
 COMMANDS
@@ -3520,7 +3521,7 @@ Vault and phrases (central)
 
 Other
   version, help [COMMAND]       Version, overview and contextual help
-  naat-ui                       Optional searchable frontend (separate executable)
+  ui                            Open the optional searchable interface (also: naat-ui)
 
 ref: 'auto' (default) uses the latest GitHub Release of banyan, or the default
 branch when there is no release yet; 'latest' requires a release; anything
@@ -3558,6 +3559,15 @@ main() {
     extract_remote_opts "$@"
     set -- "${ARGS[@]}"
     local cmd="${1:-help}"
+    if [[ "$cmd" == ui || "$cmd" == --ui ]]; then
+        [[ -z "$R_HOST" && "$REMOTE_SESSION" == 0 ]] || usage_error "launch the UI locally, then select a target inside it."
+        shift
+        local launcher
+        launcher="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/naat-ui"
+        [[ -x "$launcher" ]] || die "install the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
+        if [[ -n "$OPT_ENV" ]]; then export NAAT_ENV="$OPT_ENV"; fi
+        exec "$launcher" "$@"
+    fi
     # A server enrolled in a group is not a central.
     if (( ! REMOTE_SESSION )) && find_bundle && ! is_central; then
         if [[ -n "$R_HOST" ]]; then

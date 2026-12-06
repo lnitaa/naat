@@ -17,6 +17,8 @@
 #                                             naat on remote servers of either kind
 #
 # Options:      --uninstall     remove naat (user configuration in ~/.naat is kept)
+#               --ui            also install the searchable terminal interface
+#   curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui
 # Environment:  NAAT_OWNER, NAAT_REPO, NAAT_BRANCH   where to download from
 #               NAAT_PREFIX                           install prefix (/usr/local)
 #               NAAT_SOURCE_DIR                       install from a local clone
@@ -36,6 +38,13 @@ main() {
     say()  { printf '%s\n' "$*"; }
     fail() { printf 'install-banyan: error: %s\n' "$*" >&2; exit 1; }
 
+    local with_ui=0
+    (( $# <= 1 )) || fail "usage: install-banyan.sh [--ui | --uninstall]"
+    case "${1:-}" in
+        --ui) with_ui=1 ;;
+        ''|--uninstall) ;;
+        *) fail "unknown option: $1 (expected --ui or --uninstall)" ;;
+    esac
     if [[ "${1:-}" == "--uninstall" ]]; then
         [[ -w "$prefix" || "$(id -u)" == "0" ]] || fail "run with sudo."
         rm -f "$bin_dir/naat" "$lib_dir/age" "$lib_dir/age-plugin-batchpass" "$lib_dir/LICENSE.age" "$lib_dir/VERSION.age"
@@ -85,6 +94,7 @@ main() {
     fi
 
     fetch "bin/naat"                                  "$tmp/naat"
+    if (( with_ui )); then fetch "install-naat-ui.sh" "$tmp/install-naat-ui.sh"; fi
     fetch "vendor/age/linux-$arch/age"                  "$tmp/age"
     fetch "vendor/age/linux-$arch/age-plugin-batchpass" "$tmp/age-plugin-batchpass"
     local other="arm64"
@@ -122,6 +132,13 @@ main() {
 
     say ""
     say "Installed: $("$bin_dir/naat" version) (age $(cat "$lib_dir/VERSION.age"), linux-$arch)"
+    if (( with_ui )); then
+        NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$tmp/install-naat-ui.sh" ||
+            fail "the CLI is installed, but UI setup failed. Review the diagnostic above before retrying."
+        say "Open the interface as your normal user: naat ui"
+    elif [[ ! -x "$bin_dir/naat-ui" ]]; then
+        say "For the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
+    fi
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) say "Note: $bin_dir is not in your PATH." ;;
