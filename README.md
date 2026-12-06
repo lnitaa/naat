@@ -12,6 +12,8 @@ an S3 bucket; see "How it is organized".
 
 ## Install
 
+For the CLI and searchable UI together, use the [one-command UI installation](#optional-terminal-interface). For the base CLI alone:
+
     curl -fsSL https://raw.githubusercontent.com/lnitaa/naat/main/install-banyan.sh | sudo bash
 
 or download first, then install:

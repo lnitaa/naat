@@ -3564,7 +3564,9 @@ main() {
         shift
         local launcher
         launcher="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/naat-ui"
-        [[ -x "$launcher" ]] || die "install the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
+        if [[ ! -x "$launcher" ]]; then
+            launcher="$(type -P naat-ui)" || die "install the optional UI: curl -fsSL https://get.naatb.com/banyan | sudo bash -s -- --ui"
+        fi
         if [[ -n "$OPT_ENV" ]]; then export NAAT_ENV="$OPT_ENV"; fi
         exec "$launcher" "$@"
     fi
