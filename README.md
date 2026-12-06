@@ -177,17 +177,30 @@ Search normally to match names and descriptions. Start with a slash to search on
 
 Rerun the UI installer to update it. Identical files are reused. Modified or unmanaged destinations are preserved and named in the diagnostic. To remove the UI, run `sudo bash ./install-naat-ui.sh --uninstall` with the same prefix. The installer owns its launcher and private picker and leaves base NAAT and user data in place.
 
-### Review UI command history
+### Review command history
 
-The UI appends confirmed commands to one file on the machine running the UI, `history.tsv` in `NAAT_HOME` (normally `$HOME/.naat`). Its tab-separated columns contain the server, UTC timestamp, exit status, and a command summary. `(local)` identifies commands executed on this machine. The summary omits free-form arguments and prompt answers. Menu navigation and reading history create no entries. Bash history and `HISTFILE` are independent of this feature.
+Direct CLI invocations and confirmed UI commands append a single summary per command to one file on the machine where you invoked NAAT, `history.tsv` in `NAAT_HOME` (normally `$HOME/.naat`). Its tab-separated columns contain the server, UTC timestamp, exit status, and a command summary. `(local)` identifies commands executed on this machine. The summary omits free-form arguments and prompt answers. Menu navigation and reading history create no entries. Bash continues to record commands normally by default.
 
 ```bash
-naat hst                # all recorded UI commands
+naat hst                # all recorded commands
 naat hst --web1server   # only this server, matched exactly
 naat hst -local         # only commands executed locally
 ```
 
 Interactive terminals use less when available. Pipe or redirect the command to read the TSV directly.
+
+### Optional Bash history controls
+
+To omit lines beginning with `naat` or `sudo naat` from the current Bash history, run `source /usr/local/lib/naat/history.bash on`. Run the same command with `off` to disable the filter. For future interactive shells, add the `on` line to your own `$HOME/.bashrc`; remove it to restore the default. The filter applies to the entire input line, including any other commands on that line. NAAT continues writing its own command summaries either way.
+
+For an install that removes its own command from the current interactive Bash history, copy **one complete line**. Choose the first for CLI and UI or the second for CLI only.
+
+```bash
+(set -o pipefail; curl -fsSL https://get.naatb.com/ | sudo bash) && source /usr/local/lib/naat/history.bash forget-install /
+(set -o pipefail; curl -fsSL https://get.naatb.com/naat | sudo bash) && source /usr/local/lib/naat/history.bash forget-install /naat
+```
+
+The helper runs after both pipeline stages succeed. It checks the latest in-memory entry against the complete installation line and its URL before deleting that one entry. Other commands, open shells and existing history files remain untouched. Use the ordinary install commands to retain the installation line. Custom history hooks that immediately save commands to disk can retain a copy.
 
 ## Automation
 

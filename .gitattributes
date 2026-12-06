@@ -1,6 +1,7 @@
 # Scripts must keep LF line endings even when the repo is edited on Windows.
 *.sh        text eol=lf
 bin/naat    text eol=lf
+bin/history.bash text eol=lf
 bin/naat-ui text eol=lf
 *.age       text eol=lf
 *.md        text

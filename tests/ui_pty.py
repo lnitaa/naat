@@ -161,7 +161,8 @@ def test_remote_history(launcher):
     # Called by remote-fixture.sh after a saved tool and real SSH target are ready.
     env = dict(os.environ, NAAT_ENV="lab", TERM="xterm-256color")
     history = Path(env["NAAT_HOME"], "history.tsv")
-    assert not history.exists(), "ordinary CLI commands should not create UI history"
+    prior = history_rows(launcher.with_name("naat"), env)
+    assert any(r[0] == "loop" and "run private:tools/logger.sh" in r[3] for r in prior), prior
     with ui_session(launcher, env) as terminal:
         terminal.choose(rb"^[Menu]\ Change\ target")
         terminal.choose(b"^loop", prompt=rb"host >")
@@ -184,14 +185,14 @@ def test_remote_history(launcher):
         terminal.expect(rb"Press Enter to continue")
         terminal.send(b"\r")
     cli = launcher.with_name("naat")
-    rows = history_rows(cli, env)
+    rows = history_rows(cli, env)[len(prior):]
     assert [row[0] for row in rows] == ["loop", "(local)"], rows
     assert rows[0][2] == "23" and "--host loop" in rows[0][3] and "--env lab" in rows[0][3], rows
     assert "run private:tools/logger.sh" in rows[0][3] and "env list" in rows[1][3], rows
-    assert rows[:1] == history_rows(cli, env, "--loop")
+    assert rows[:1] == history_rows(cli, env, "--loop")[-1:]
     assert not history_rows(cli, env, "--loo")
-    assert rows[1:] == history_rows(cli, env, "-local")
-    assert rows == history_rows(cli, env), "viewing the history added a record"
+    assert rows[1:] == history_rows(cli, env, "-local")[-1:]
+    assert prior + rows == history_rows(cli, env), "viewing the history added a record"
     assert "test-sensitive-value" not in history.read_text()
     assert history.stat().st_mode & 0o777 == 0o600
 
@@ -280,6 +281,8 @@ def test_ui(launcher):
             terminal.send(b"\r")
 
         rows = history_rows(launcher.with_name("naat"), env)
+        assert [r[3] for r in rows[:2]] == ["naat repo add", "naat download demo:hello.sh"]
+        rows = rows[2:]
         assert [row[0] for row in rows] == ["(local)"] * 4, rows
         assert [row[2] for row in rows] == ["0", "7", "7", "0"], rows
         for row, command in zip(rows, ["version", "execute demo:hello.sh", "run demo:hello.sh", "docs"]):

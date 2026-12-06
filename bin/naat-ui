@@ -47,7 +47,7 @@ group_options() {
 
 load_rows() {
     local raw
-    raw="$("${cli[@]}" "$@")" || return 1
+    raw="$(NAAT_INTERNAL_QUERY=1 "${cli[@]}" "$@")" || return 1
     if [[ "${raw%%$'\n'*}" != naat-rows-v1 ]]; then
         printf 'naat-ui: this CLI does not provide naat-rows-v1 for %s; update the CLI and UI together.\n' "$*" >&2
         return 1
@@ -130,8 +130,8 @@ load_tools() {
 # read just the group from their local configuration report.
 default_group() {
     local value
-    if ! value=$("${cli[@]}" configure get active_group 2>/dev/null); then
-        value=$("${cli[@]}" configure list | awk '
+    if ! value=$(NAAT_INTERNAL_QUERY=1 "${cli[@]}" configure get active_group 2>/dev/null); then
+        value=$(NAAT_INTERNAL_QUERY=1 "${cli[@]}" configure list | awk '
             /^active group +/ && $3 !~ /^[(]/ { print $3 }
             /^role +server of group / { print $5 }')
     fi
