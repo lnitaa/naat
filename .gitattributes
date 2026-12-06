@@ -14,4 +14,15 @@ vendor/fzf/SHA256SUMS text eol=lf
 vendor/fzf/UPSTREAM_SHA256SUMS text eol=lf
 vendor/fzf/VERSION text eol=lf
 vendor/fzf/LICENSE text eol=lf
+vendor/glow/linux-*/* binary
+vendor/less/linux-*/* binary
+vendor/glow/SHA256SUMS text eol=lf
+vendor/less/SHA256SUMS text eol=lf
+vendor/glow/LICENSE text eol=lf
+vendor/less/LICENSE text eol=lf
+vendor/glow/VERSION text eol=lf
+vendor/less/VERSION text eol=lf
+vendor/glow/UPSTREAM_SHA256SUMS text eol=lf
+vendor/less/UPSTREAM_SHA256SUMS text eol=lf
+*.tar.xz              binary
 *.tar.gz              binary

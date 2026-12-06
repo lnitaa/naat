@@ -9,13 +9,16 @@ export HOME="$work/home" NAAT_HOME="$work/home/.naat" NAAT_PREFIX="$work/prefix"
 export NAAT_SOURCE_DIR="$work/source"
 mkdir -p "$NAAT_PREFIX/bin" "$NAAT_HOME/scripts" "$HOME/.aws" "$NAAT_SOURCE_DIR/bin"
 install -m 755 "$project/bin/naat" "$NAAT_PREFIX/bin/naat"
+install -Dm644 "$project/README.md" "$NAAT_PREFIX/share/doc/naat/README.md"
+cp "$project/README.md" "$NAAT_SOURCE_DIR/"
+cp "$project/install-naat.sh" "$NAAT_SOURCE_DIR/"
 cp "$project/bin/naat-ui" "$NAAT_SOURCE_DIR/bin/"
 ln -s "$project/vendor" "$NAAT_SOURCE_DIR/vendor"
 printf 'ref=main\n' >"$NAAT_HOME/config"
 printf 'fixture credentials\n' >"$HOME/.aws/credentials"
 printf 'saved operator changes\n' >"$NAAT_HOME/scripts/local-operator-file"
 chmod 600 "$HOME/.aws/credentials"
-preserve=("$NAAT_HOME/config" "$HOME/.aws/credentials" "$NAAT_HOME/scripts/local-operator-file" "$NAAT_PREFIX/bin/naat")
+preserve=("$NAAT_HOME/config" "$HOME/.aws/credentials" "$NAAT_HOME/scripts/local-operator-file" "$NAAT_PREFIX/bin/naat" "$NAAT_PREFIX/share/doc/naat/README.md")
 sha256sum "${preserve[@]}" >"$work/baseline"
 install_ui() { bash "$project/install-naat-ui.sh" "$@"; }
 launcher="$NAAT_PREFIX/bin/naat-ui"

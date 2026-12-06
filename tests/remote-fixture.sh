@@ -99,6 +99,7 @@ naat repo add private "$url" --ref main
 naat repo show private | grep -Fx 'origin: local'
 [[ $(wc -l < "$NAAT_HOME/repos.tsv") == 1 ]]
 expect_fixture 'git copy' execute private:tools/logger.sh 'two words' --host
+cmp "$project/README.md" "$NAAT_REMOTE_PREFIX/share/doc/naat/README.md"
 remote download --no-edit private:tools/logger.sh
 checkout="$remote_home/checkouts/private"
 [[ -d "$checkout/.git" && ! -f "$remote_home/repos.tsv" ]]

@@ -9,6 +9,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
 Usage: naat-ui
 Search names and descriptions. Start with / for command and script names only.
 For example, /repo set finds the repo set command. Erase / for normal search.
+[Menu] entries are actions inside this interface. Select docs to read the offline guide.
 Browse tools loads scripts from the selected repository. Saved tools lists downloads on the target.
 Enter opens details and argument entry. Review the target and command before confirming.
 Esc returns from a picker or exits the main menu.
@@ -141,12 +142,12 @@ make_menu() {
     local id section summary syntax
     # Fields: kind, dispatch ID, slash-search name, label, description, syntax.
     # Navigation has no slash-search name.
-    printf 'nav\ttools\t-\tBrowse tools\tSearch scripts in %s\n' "$source_name"
-    printf 'nav\tsaved\t-\tSaved tools\tBrowse downloads on %s\n' "${host:-this machine}"
-    printf 'nav\tsource\t-\tChange repository\tChoose a tool source\n'
-    printf 'nav\tgroup\t-\tChange environment\tChoose a group for this session\n'
-    printf 'nav\thost\t-\tChange target\tChoose this machine or a server\n'
-    [[ -z "$host" ]] || printf 'nav\tsudo\t-\tToggle remote sudo\tChange privileges on %s\n' "$host"
+    printf 'nav\ttools\t-\t[Menu] Browse tools\tSearch scripts in %s\n' "$source_name"
+    printf 'nav\tsaved\t-\t[Menu] Saved tools\tBrowse downloads on %s\n' "${host:-this machine}"
+    printf 'nav\tsource\t-\t[Menu] Change repository\tChoose a tool source\n'
+    printf 'nav\tgroup\t-\t[Menu] Change environment\tChoose a group for this session\n'
+    printf 'nav\thost\t-\t[Menu] Change target\tChoose this machine or a server\n'
+    [[ -z "$host" ]] || printf 'nav\tsudo\t-\t[Menu] Toggle remote sudo\tChange privileges on %s\n' "$host"
     if [[ -n "$tools" ]]; then
         while IFS=$'\t' read -r id summary syntax; do
             [[ -n "$id" && "$id" != -* ]] && printf '%s\t%s\t/%s\t%s\t%s\t%s\n' "$tool_kind" "$id" "$id" "$id" "${summary:-No description published}" "$syntax"
@@ -228,7 +229,7 @@ perform() {
     prefix=("${context[@]}")
     local target="this machine" env_scope="not used" repo_scope="not used"
     case "${words[0]}" in
-        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help) ;;
+        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help|docs) ;;
         *)
             if [[ -n "$host" ]]; then
                 prefix+=(--host "$host")

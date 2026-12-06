@@ -34,7 +34,7 @@
 # =============================================================================
 set -euo pipefail
 
-NAAT_VERSION="0.9.1"
+NAAT_VERSION="0.9.2"
 
 NAAT_HOME="${NAAT_HOME:-$HOME/.naat}"
 CONFIG_FILE="$NAAT_HOME/config"
@@ -2039,6 +2039,8 @@ remote_install() {
     else info "naat: installing naat $NAAT_VERSION on $H_NAME ..."; fi
 
     stage="$WORK/push"; mkdir -p "$stage"
+    local guide
+    if guide="$(guide_path "${dir%/bin}")"; then cp "$guide" "$stage/README.md"; fi
     cp "$self" "$stage/naat"
     cp "$agedir/age" "$agedir/age-plugin-batchpass" "$stage/"
     # shellcheck disable=SC2016  # expanded by the remote shell
@@ -2053,7 +2055,11 @@ if ! mkdir -p "$p/bin" "$p/lib/naat" 2>/dev/null || [ ! -w "$p/bin" ] || [ ! -w 
 $S install -d -m 755 "$p/bin" "$p/lib/naat" \
  && $S install -m 755 "$d/age" "$d/age-plugin-batchpass" "$p/lib/naat/" \
  && $S install -m 755 "$d/naat" "$p/bin/naat"
-rc=$?; rm -rf "$d"; exit $rc'
+rc=$?
+if [ "$rc" = 0 ] && [ -f "$d/README.md" ]; then
+    $S install -D -m 644 "$d/README.md" "$p/share/doc/naat/README.md" || echo "Could not install the NAAT guide." >&2
+fi
+rm -rf "$d"; exit $rc'
     "${SSH[@]}" "$tflag" "$H_TARGET" "bash -c $(printf '%q' "$script") naat-install $(printf '%q' "$REMOTE_PREFIX") $(printf '%q' "$rdir")" || rc=$?
     (( rc == 0 )) || die "installing naat on $RM_LABEL failed (exit $rc). The login user needs sudo to write in $REMOTE_PREFIX."
 }
@@ -2092,6 +2098,7 @@ remote_dispatch() {
     case "$cmd" in
         "") usage; exit 0 ;;
         help|--help|-h) shift; usage "$@"; exit 0 ;;
+        docs) shift; cmd_docs "$@"; exit 0 ;;
         host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
             usage_error "'naat $cmd' works on this machine (central); do not combine it with --host." ;;
         configure)
@@ -2376,11 +2383,56 @@ purge_apply() {
     if [[ -f "$home/.gitconfig" && ! -s "$home/.gitconfig" ]]; then rm -f "$home/.gitconfig"; fi
 }
 
+guide_path() {
+    local prefix=$1
+    if [[ -r "$prefix/share/doc/naat/README.md" ]]; then
+        printf '%s\n' "$prefix/share/doc/naat/README.md"
+    elif [[ -f "$prefix/install-naat.sh" && -r "$prefix/README.md" ]]; then
+        printf '%s\n' "$prefix/README.md"
+    else
+        return 1
+    fi
+}
+
+doc_viewer() {
+    local name=$1 libdir=$2 candidate
+    for candidate in "$(type -P "$name")" "$libdir/$name"; do
+        if [[ -x "$candidate" ]] && "$candidate" --version >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+    return 1
+}
+
+cmd_docs() {
+    (( $# == 0 )) || usage_error "usage: naat docs"
+    local self prefix guide glow less pager viewer_path="$PATH"
+    self="$(readlink -f "${BASH_SOURCE[0]}")"
+    prefix="${self%/bin/*}"
+    guide="$(guide_path "$prefix")" || die "offline guide missing; rerun the NAAT installer."
+    if [[ -t 0 && -t 1 ]]; then
+        less="$(doc_viewer less "$prefix/lib/naat")" || less=""
+        if glow="$(doc_viewer glow "$prefix/lib/naat")"; then
+            # Glow delegates paging to PAGER. A private less may be outside PATH.
+            pager=cat
+            if [[ -n "$less" ]]; then
+                pager="less -R"
+                viewer_path="${less%/*}:$PATH"
+            fi
+            PATH="$viewer_path" PAGER="$pager" "$glow" -p "$guide" && return
+        fi
+        if [[ -n "$less" ]]; then "$less" "$guide" && return; fi
+    fi
+    cat -- "$guide"
+}
+
 program_files() {   # the installed naat program (nothing when run from a source checkout)
     local self dir
     self="$(readlink -f "${BASH_SOURCE[0]}")"; dir="$(dirname "$self")"
     [[ "${self##*/}" == "naat" && "${dir##*/}" == "bin" && -d "$dir/../lib/naat" && ! -d "$dir/../vendor" ]] || return 0
     printf '%s\n' "$self" "$(cd "$dir/../lib/naat" && pwd)"
+    if [[ -f "$dir/../share/doc/naat/README.md" ]]; then printf '%s\n' "$dir/../share/doc/naat/README.md"; fi
 }
 
 cmd_purge() {
@@ -3457,6 +3509,7 @@ vault configure	Vault	Fetch and test the S3 vault settings	vault configure
 update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--repo DIR]
 change-phrase	Vault	Change the central master phrase	change-phrase
 sync-token	Vault	Refresh the encrypted Banyan token	sync-token
+docs	Other	Read the offline NAAT user guide	docs
 ui	Other	Open the optional searchable terminal interface	ui [--help]
 version	Other	Display the installed CLI version	version
 help	Other	Browse commands or read help for one command	help [COMMAND [SUBCOMMAND]]
@@ -3525,6 +3578,7 @@ Vault and phrases (central)
 
 Other
   version, help [COMMAND]       Version, overview and contextual help
+  docs                          Read the offline user guide
   ui                            Open the optional searchable interface (also: naat-ui)
 
 ref: 'auto' (default) uses the latest GitHub Release of banyan, or the default
@@ -3612,6 +3666,7 @@ main() {
         execute|exec)                      cmd_execute "$@" ;;
         run)                               cmd_run "$@" ;;
         version|--version|-V)              echo "naat $NAAT_VERSION" ;;
+        docs)                              cmd_docs "$@" ;;
         help|--help|-h)                    usage "$@" ;;
         *)                                 usage_error "unknown command: $cmd" ;;
     esac

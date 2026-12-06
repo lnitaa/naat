@@ -15,15 +15,18 @@ unset NAAT_SOURCE_DIR
 # Reading from stdin exercises the same argument and download path as curl | bash.
 bash -s <"$project/install-naat.sh" >/dev/null
 [[ ! -e "$NAAT_PREFIX/bin/naat-ui" ]]
+"$NAAT_PREFIX/bin/naat" docs | cmp "$project/README.md" -
 if "$NAAT_PREFIX/bin/naat" ui >"$work/message" 2>&1; then exit 1; fi
 grep -Fq -- 'https://get.naatb.com/ | sudo bash' "$work/message"
 # The default route must bootstrap from stdin on an empty prefix.
 export NAAT_PREFIX="$work/default"
 bash -s <"$project/install-naat-ui.sh"
-# An older CLI in the same prefix must gain the ui subcommand, too.
-printf '#!/usr/bin/env bash\nexit 2\n' >"$work/base/bin/naat"
+# Simulate the preceding release, with UI support and no docs entry.
+sed -i '/^docs[[:blank:]]/d' "$work/base/bin/naat"
 NAAT_PREFIX="$work/base" bash -s <"$project/install-naat-ui.sh" >/dev/null
 "$work/base/bin/naat" ui --help | grep -F 'Usage: naat-ui'
+"$work/base/bin/naat" help docs | grep -F docs
+"$work/base/bin/naat" docs | cmp "$project/README.md" -
 "$NAAT_PREFIX/bin/naat" ui --help | grep -F 'Usage: naat-ui'
 python3 "$project/tests/ui_pty.py" "$NAAT_PREFIX/bin/naat"
 cmp "$NAAT_HOME/config" "$work/original-config"

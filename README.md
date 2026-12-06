@@ -25,6 +25,12 @@ Installs `/usr/local/bin/naat` plus the bundled encryption binaries in
 `/usr/local/lib/naat/`. Linux amd64 and arm64; only `bash` and `curl` are
 required. Re-run to upgrade; `sudo bash install-naat.sh --uninstall` removes it.
 
+## Read the guide offline
+
+Run `naat docs` in the terminal or select `docs` in `naat ui` to open the README shipped with your installation. Press `q` to leave the pager. For a quick syntax reminder, use `naat help` followed by the command name, such as `naat help repo set`.
+
+In an interactive terminal, NAAT renders the guide with Glow when available, falls back to less, and finally prints it with cat. Redirecting `naat docs` writes the original Markdown. The installer reuses working system viewers and can install private copies from the NAAT checkout during an offline install.
+
 ## How it is organized
 
 - **Central**: your Linux/WSL machine. It holds the **master phrase** and a
@@ -167,7 +173,7 @@ naat-ui
 
 The installer reads the checkout directly, including the matching Linux amd64 or arm64 `fzf` executable. Its binaries, pinned upstream source, license and checksums ship in [vendor/fzf](vendor/fzf/README.md). For a custom prefix set `NAAT_PREFIX` as with the base installer. To install using source files in another location, set `NAAT_SOURCE_DIR`. The managed servers only need the base CLI.
 
-Search normally to match names and descriptions. Start with a slash to search only full command and loaded script names. For example, `/repo set` includes the subcommand. Clear the slash to return to normal search. Select a result to see its syntax and execution context. Open **Browse tools** to load scripts from the selected source, then search for an operation such as `remote desktop`. Choose the environment and host for the action, review the arguments and run the displayed command. Input, editors and live output use the same terminal as the CLI. Press Esc to return. `naat help execute` also gives command-specific help without the UI.
+Search normally to match names and descriptions. Start with a slash to search only full command and loaded script names. For example, `/repo set` includes the subcommand. Clear the slash to return to normal search. Select a result to see its syntax and execution context. Entries labeled **[Menu]** control the interface. Open **[Menu] Browse tools** to load scripts from the selected source, then search for an operation such as `remote desktop`. Choose the environment and host for the action, review the arguments and run the displayed command. Input, editors and live output use the same terminal as the CLI. Press Esc to return. `naat help execute` also gives command-specific help without the UI.
 
 Rerun the UI installer to update it. Identical files are reused. Modified or unmanaged destinations are preserved and named in the diagnostic. To remove the UI, run `sudo bash ./install-naat-ui.sh --uninstall` with the same prefix. The installer owns its launcher and private picker and leaves base NAAT and user data in place.
 

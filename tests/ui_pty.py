@@ -84,7 +84,7 @@ def prepare_source(cli, env):
 
 
 def run_tool(terminal, saved):
-    terminal.choose(b"^Saved tools" if saved else b"^Browse tools")
+    terminal.choose(rb"^[Menu]\ Saved\ tools" if saved else rb"^[Menu]\ Browse\ tools")
     terminal.expect(rb"Search commands and scripts >")
     terminal.send(b"/diagnostic")
     terminal.expect(rb"\b0/\d+")  # Present in the description only.
@@ -133,7 +133,11 @@ def test_ui(launcher):
 
         terminal = Terminal(fd)
         try:
-            terminal.choose(b"^Change environment")
+            terminal.expect(rb"\[Menu\] Browse tools")
+            terminal.send(rb"^[Menu]\ Change\ environment")
+            terminal.expect(rb"\b1/\d+")
+            terminal.send(b"\r")
+            terminal.expect(rb"<picker-closed>")
             terminal.expect(rb"group >")
             terminal.send(b"\x1b")  # Cancel the context picker.
             terminal.choose(b"display installed cli")  # Search the description.
@@ -146,7 +150,7 @@ def test_ui(launcher):
             terminal.expect(rb"Last command: version .*exit 0")
             terminal.expect(rb"Press Enter to continue")
             terminal.send(b"\r")
-            terminal.choose(b"^Change repository")
+            terminal.choose(rb"^[Menu]\ Change\ repository")
             terminal.choose(b"^demo", prompt=rb"source >")
             terminal.expect(rb"Search commands >")
             terminal.send(b"/repo set")
@@ -158,7 +162,7 @@ def test_ui(launcher):
             terminal.send(b"\x1b")
             run_tool(terminal, saved=False)
             run_tool(terminal, saved=True)
-            terminal.choose(b"^Change target")
+            terminal.choose(rb"^[Menu]\ Change\ target")
             terminal.choose(b"^web1", prompt=rb"host >")
             terminal.choose(b"/configure$")
             terminal.expect(rb"Enroll web1")
@@ -173,6 +177,16 @@ def test_ui(launcher):
             terminal.expect(rb"  naat repo list")
             terminal.expect(rb"Run this command\?")
             terminal.send(b"n\r")
+            terminal.choose(b"/docs$")
+            terminal.expect(rb"Target: this machine")
+            terminal.expect(rb"  naat docs")
+            terminal.expect(rb"Run this command\?")
+            terminal.send(b"y\r")
+            terminal.expect(rb"Toolbox CLI", timeout=20)
+            terminal.send(b"q")
+            terminal.expect(rb"Last command: docs .*exit 0")
+            terminal.expect(rb"Press Enter to continue")
+            terminal.send(b"\r")
             terminal.expect(rb"Search commands(?: and scripts)? >")
             terminal.send(b"\x1b")  # Cancel the main picker and exit.
             for _ in range(100):
@@ -198,4 +212,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     test_ui(Path(sys.argv[1]).resolve(strict=True))
-    print("PASS: bundled fzf, scoped command details, multiword and script name search, description search, temporary and saved execution")
+    print("PASS: menu labels, local offline guide, scoped command details, name and description search, tool execution")

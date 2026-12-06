@@ -10,6 +10,8 @@
 #
 # Installs:
 #   /usr/local/bin/naat                       the CLI
+#   /usr/local/share/doc/naat/README.md       offline user guide
+#   /usr/local/lib/naat/{glow,less}           viewers if missing from the host
 #   /usr/local/lib/naat/age                   bundled encryption tool
 #   /usr/local/lib/naat/age-plugin-batchpass  (non-interactive passphrase mode)
 #   /usr/local/lib/naat/linux-<other cpu>/    same two binaries for the other CPU
@@ -32,22 +34,25 @@ main() {
     local branch="${NAAT_BRANCH:-main}"
     local prefix="${NAAT_PREFIX:-/usr/local}"
     local base_url="${NAAT_RAW_URL:-https://raw.githubusercontent.com}/$owner/$repo/$branch"
-    local bin_dir="$prefix/bin" lib_dir="$prefix/lib/naat"
+    local bin_dir="$prefix/bin" lib_dir="$prefix/lib/naat" doc_dir="$prefix/share/doc/naat"
     local source_dir="${NAAT_SOURCE_DIR:-}"
 
     say()  { printf '%s\n' "$*"; }
     fail() { printf 'install-naat: error: %s\n' "$*" >&2; exit 1; }
 
-    local with_ui=0
+    local with_ui=0 viewers_only=0
     (( $# <= 1 )) || fail "usage: install-naat.sh [--ui | --uninstall]"
     case "${1:-}" in
         --ui) with_ui=1 ;;
+        --ensure-doc-viewers) viewers_only=1 ;; # Used by the UI installer on an existing base install.
         ''|--uninstall) ;;
         *) fail "unknown option: $1 (expected --ui or --uninstall)" ;;
     esac
     if [[ "${1:-}" == "--uninstall" ]]; then
         [[ -w "$prefix" || "$(id -u)" == "0" ]] || fail "run with sudo."
         rm -f "$bin_dir/naat" "$lib_dir/age" "$lib_dir/age-plugin-batchpass" "$lib_dir/LICENSE.age" "$lib_dir/VERSION.age"
+        rm -f "$doc_dir/README.md" "$lib_dir"/{glow,less,LICENSE.glow,LICENSE.less}
+        rmdir "$doc_dir" 2>/dev/null || true
         rm -f "$lib_dir"/linux-*/age "$lib_dir"/linux-*/age-plugin-batchpass
         rmdir "$lib_dir"/linux-* 2>/dev/null || true
         rmdir "$lib_dir" 2>/dev/null || true
@@ -78,13 +83,45 @@ main() {
     # shellcheck disable=SC2064  # expand $tmp now on purpose
     trap "rm -rf '$tmp'" EXIT
 
-    fetch() {   # fetch REPO_PATH DEST
+    try_fetch() {   # try_fetch REPO_PATH DEST
         if [[ -n "$source_dir" ]]; then
-            cp "$source_dir/$1" "$2" || fail "missing $1 in $source_dir"
+            cp -- "$source_dir/$1" "$2"
         else
-            curl -fsSL --retry 3 -o "$2" "$base_url/$1" || fail "could not download $base_url/$1"
+            curl -fsSL --retry 3 -o "$2" "$base_url/$1"
         fi
     }
+
+    fetch() { try_fetch "$@" || fail "could not read $1 from ${source_dir:-$base_url}"; }
+
+    install_viewer() {
+        local name="$1" stage="$tmp/$1-assets" host_path
+        host_path="$(type -P "$name")"
+        if [[ -n "$host_path" ]] && "$host_path" --version >/dev/null 2>&1; then return 0; fi
+        if [[ -x "$lib_dir/$name" ]] && "$lib_dir/$name" --version >/dev/null 2>&1; then return 0; fi
+
+        mkdir -p -- "$stage/linux-$arch" || return 1
+        local asset expected
+        try_fetch "vendor/$name/SHA256SUMS" "$stage/SHA256SUMS" || return 1
+        for asset in LICENSE "linux-$arch/$name"; do
+            try_fetch "vendor/$name/$asset" "$stage/$asset" || return 1
+            expected="$(awk -v path="$asset" '$2 == path {print $1}' "$stage/SHA256SUMS")"
+            [[ "$expected" =~ ^[0-9a-f]{64}$ && "$expected" == "$(sha256sum < "$stage/$asset" | cut -d' ' -f1)" ]] || return 1
+        done
+        chmod 755 "$stage/linux-$arch/$name" || return 1
+        "$stage/linux-$arch/$name" --version >/dev/null 2>&1 || return 1
+        install -d -m 755 "$lib_dir" &&
+            install -m 644 "$stage/LICENSE" "$lib_dir/LICENSE.$name" &&
+            install -m 755 "$stage/linux-$arch/$name" "$lib_dir/$name"
+    }
+
+    ensure_viewers() {
+        local viewer
+        for viewer in glow less; do
+            install_viewer "$viewer" || printf 'install-naat: optional %s unavailable; naat docs will use another viewer.\n' "$viewer" >&2
+        done
+    }
+
+    if (( viewers_only )); then ensure_viewers; return; fi
 
     if [[ -n "$source_dir" ]]; then
         say "Installing naat from $source_dir ..."
@@ -94,6 +131,8 @@ main() {
     fi
 
     fetch "bin/naat"                                  "$tmp/naat"
+    fetch README.md                                   "$tmp/README.md"
+    [[ -s "$tmp/README.md" ]] || fail "empty NAAT user guide"
     if (( with_ui )); then fetch "install-naat-ui.sh" "$tmp/install-naat-ui.sh"; fi
     fetch "vendor/age/linux-$arch/age"                  "$tmp/age"
     fetch "vendor/age/linux-$arch/age-plugin-batchpass" "$tmp/age-plugin-batchpass"
@@ -121,7 +160,8 @@ main() {
     head -n 1 "$tmp/naat" | grep -q '^#!' || fail "the downloaded naat script looks wrong."
     sed -i 's/\r$//' "$tmp/naat"
 
-    install -d -m 755 "$bin_dir" "$lib_dir"
+    install -d -m 755 "$bin_dir" "$lib_dir" "$doc_dir"
+    if ! cmp -s "$tmp/README.md" "$doc_dir/README.md"; then install -m 644 "$tmp/README.md" "$doc_dir/README.md"; fi
     install -m 755 "$tmp/age" "$tmp/age-plugin-batchpass" "$lib_dir/"
     install -m 644 "$tmp/LICENSE.age" "$tmp/VERSION.age" "$lib_dir/"
     install -d -m 755 "$lib_dir/linux-$other"
@@ -130,6 +170,7 @@ main() {
 
     "$lib_dir/age" --version >/dev/null 2>&1 || fail "the bundled age binary does not run on this system."
 
+    ensure_viewers
     say ""
     say "Installed: $("$bin_dir/naat" version) (age $(cat "$lib_dir/VERSION.age"), linux-$arch)"
     if (( with_ui )); then

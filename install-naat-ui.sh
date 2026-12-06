@@ -136,11 +136,24 @@ main() {
         return
     fi
 
-    # A UI command catalog entry identifies a CLI that supports this launcher.
-    # Inspect the file without running the existing CLI as the installing user.
-    if [[ ! -x "$bindir/naat" ]] || ! grep -q '^ui[[:blank:]]' "$bindir/naat"; then
+    # Upgrade older installations so the new Docs menu item opens the guide.
+    if [[ ! -x "$bindir/naat" || ! -s "$prefix/share/doc/naat/README.md" ]] ||
+        ! grep -q '^ui[[:blank:]]' "$bindir/naat" || ! grep -q '^docs[[:blank:]]' "$bindir/naat"; then
         fetch install-naat.sh "$work/install-naat.sh"
         NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$work/install-naat.sh"
+    else
+        # Keep the existing CLI and its matching guide. Retry optional viewers
+        # that could not be installed previously or have since been removed.
+        local viewer host_path
+        for viewer in glow less; do
+            host_path="$(type -P "$viewer" || true)"
+            if [[ -n "$host_path" ]] && "$host_path" --version >/dev/null 2>&1; then continue; fi
+            if [[ -x "$prefix/lib/naat/$viewer" ]] && "$prefix/lib/naat/$viewer" --version >/dev/null 2>&1; then continue; fi
+            ( fetch install-naat.sh "$work/install-naat.sh" &&
+                NAAT_PREFIX="$prefix" NAAT_SOURCE_DIR="$source_dir" bash "$work/install-naat.sh" --ensure-doc-viewers ) ||
+                printf 'install-naat-ui: optional viewer setup unavailable; naat docs can still display the guide.\n' >&2
+            break
+        done
     fi
 
     mkdir -p -- "$bindir" "$libdir"
