@@ -52,7 +52,7 @@ class Terminal:
             self.buffer += chunk
         raise AssertionError(f"missing {pattern!r}; terminal tail: {plain[-800:]!r}")
 
-    def choose(self, query, prompt=rb"NAAT >"):
+    def choose(self, query, prompt=rb"Search commands(?: and scripts)? >"):
         self.expect(prompt)
         self.send(query)
         # Wait for fzf's result count before choosing. Sending Enter with the
@@ -85,12 +85,21 @@ def prepare_source(cli, env):
 
 def run_tool(terminal, saved):
     terminal.choose(b"^Saved tools" if saved else b"^Browse tools")
-    terminal.choose(b"remote desktop")
+    terminal.expect(rb"Search commands and scripts >")
+    terminal.send(b"/diagnostic")
+    terminal.expect(rb"\b0/\d+")  # Present in the description only.
+    terminal.send(b"\x15")  # Clear query and restore normal search.
+    terminal.expect(rb"\b[1-9]\d*/\d+")
+    terminal.send(b"/hello.sh" if saved else b"remote desktop")
+    terminal.expect(rb"\b1/\d+")
+    terminal.send(b"\r")
+    terminal.expect(rb"<picker-closed>")
     terminal.expect(rb"Usage: \[MESSAGE\]")
     if not saved:
         terminal.choose(b"^execute", prompt=rb"Action >")
         terminal.expect(rb"Optional repository ref")
         terminal.send(b"\r")
+    terminal.expect(rb"Repository: demo")
     terminal.expect(rb"Argument \(empty to finish\):")
     terminal.send(b"round trip\r")
     terminal.expect(rb"Argument \(empty to finish\):")
@@ -111,6 +120,11 @@ def test_ui(launcher):
                "LC_ALL": "C.UTF-8", "PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file"}
         prepare_source(launcher.with_name("naat"), env)
+        group = Path(env["NAAT_HOME"], "envs", "lab")
+        group.mkdir(parents=True)
+        (group / "env.conf").write_text("description = Test group\n")
+        (group / "hosts.conf").write_text("web1 | tester@example.invalid | 22 |\n")
+        Path(env["NAAT_HOME"], "current-env").write_text("lab\n")
         pid, fd = pty.fork()
         if pid == 0:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
@@ -119,7 +133,7 @@ def test_ui(launcher):
 
         terminal = Terminal(fd)
         try:
-            terminal.choose(b"^Environment")
+            terminal.choose(b"^Change environment")
             terminal.expect(rb"group >")
             terminal.send(b"\x1b")  # Cancel the context picker.
             terminal.choose(b"display installed cli")  # Search the description.
@@ -132,11 +146,34 @@ def test_ui(launcher):
             terminal.expect(rb"Last command: version .*exit 0")
             terminal.expect(rb"Press Enter to continue")
             terminal.send(b"\r")
-            terminal.choose(b"^Repository")
+            terminal.choose(b"^Change repository")
             terminal.choose(b"^demo", prompt=rb"source >")
+            terminal.expect(rb"Search commands >")
+            terminal.send(b"/repo set")
+            # Fuzzy search can also find "repo reset"; the full name ranks first.
+            terminal.expect(rb"\b[12]/\d+")
+            terminal.send(b"\r")
+            terminal.expect(rb"Usage: repo set NAME URL")
+            terminal.expect(rb"Registration >")
+            terminal.send(b"\x1b")
             run_tool(terminal, saved=False)
             run_tool(terminal, saved=True)
-            terminal.expect(rb"NAAT >")
+            terminal.choose(b"^Change target")
+            terminal.choose(b"^web1", prompt=rb"host >")
+            terminal.choose(b"/configure$")
+            terminal.expect(rb"Enroll web1")
+            terminal.expect(rb"Target: web1 \(SSH\)")
+            terminal.expect(rb"Environment: lab")
+            terminal.expect(rb"  naat --host web1 configure")
+            terminal.expect(rb"Run this command\?")
+            terminal.send(b"n\r")
+            terminal.choose(b"/repo list$")
+            terminal.expect(rb"Target: this machine")
+            terminal.expect(rb"Repository: all registrations on this machine")
+            terminal.expect(rb"  naat repo list")
+            terminal.expect(rb"Run this command\?")
+            terminal.send(b"n\r")
+            terminal.expect(rb"Search commands(?: and scripts)? >")
             terminal.send(b"\x1b")  # Cancel the main picker and exit.
             for _ in range(100):
                 done, status = os.waitpid(pid, os.WNOHANG)
@@ -161,4 +198,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     test_ui(Path(sys.argv[1]).resolve(strict=True))
-    print("PASS: bundled fzf, context cancellation, help, tool description search, temporary and saved execution")
+    print("PASS: bundled fzf, scoped command details, multiword and script name search, description search, temporary and saved execution")

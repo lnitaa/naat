@@ -5,9 +5,14 @@ set -uo pipefail
 
 fail() { printf 'naat-ui: %s\n' "$*" >&2; exit 1; }
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    printf '%s\n' 'Usage: naat-ui' 'Search commands, browse tools and select an environment or host.' \
-        'Select Browse tools to load the selected repository. Then search by name, path or description.' \
-        'Type to filter, use the arrow keys to move, Enter to select, and Esc to go back.'
+    cat <<'HELP'
+Usage: naat-ui
+Search names and descriptions. Start with / for command and script names only.
+For example, /repo set finds the repo set command. Erase / for normal search.
+Browse tools loads scripts from the selected repository. Saved tools lists downloads on the target.
+Enter opens details and argument entry. Review the target and command before confirming.
+Esc returns from a picker or exits the main menu.
+HELP
     exit 0
 fi
 (( $# == 0 )) || fail "usage: naat-ui [--help]"
@@ -99,16 +104,17 @@ select_context() {
 
 load_tools() {
     local kind="$1" location="$source_name"
-    local -a query=(list --source "$source_name" --rows)
+    group_options
+    local -a query=("${context[@]}")
     if [[ "$kind" == saved ]]; then
-        group_options
-        query=("${context[@]}")
         if [[ -n "$host" ]]; then
             query+=(--host "$host")
             (( remote_sudo )) && query+=(--sudo)
         fi
         query+=(list local --rows)
         location="${host:-this machine}"
+    else
+        query+=(list --source "$source_name" --rows)
     fi
     if load_rows "${query[@]}"; then
         tool_kind="$kind"
@@ -119,24 +125,46 @@ load_tools() {
     fi
 }
 
+# Resolve the group through the CLI. Older installations also support the UI;
+# read just the group from their local configuration report.
+default_group() {
+    local value
+    if ! value=$("${cli[@]}" configure get active_group 2>/dev/null); then
+        value=$("${cli[@]}" configure list | awk '
+            /^active group +/ && $3 !~ /^[(]/ { print $3 }
+            /^role +server of group / { print $5 }')
+    fi
+    if [[ "$value" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]; then printf '%s' "$value"; else printf 'none selected'; fi
+}
+
 make_menu() {
-    local id section summary syntax privilege="" saved_target="this machine"
-    (( remote_sudo )) && privilege=" (sudo)"
-    [[ -z "$host" ]] || saved_target="$host over SSH"
-    printf 'nav\ttools\tBrowse tools\tLoad scripts from %s to search their names and descriptions\n' "$source_name"
-    printf 'nav\tsaved\tSaved tools\tRead downloads on %s\n' "$saved_target"
-    printf 'nav\tsource\tRepository\t%s\n' "$source_name"
-    printf 'nav\tgroup\tEnvironment\t%s\n' "${group:-active group}"
-    printf 'nav\thost\tTarget\t%s%s\n' "${host:-local}" "$privilege"
-    [[ -z "$host" ]] || printf 'nav\tsudo\tRemote sudo\t%s\n' "${privilege:-off}"
+    local id section summary syntax
+    # Fields: kind, dispatch ID, slash-search name, label, description, syntax.
+    # Navigation has no slash-search name.
+    printf 'nav\ttools\t-\tBrowse tools\tSearch scripts in %s\n' "$source_name"
+    printf 'nav\tsaved\t-\tSaved tools\tBrowse downloads on %s\n' "${host:-this machine}"
+    printf 'nav\tsource\t-\tChange repository\tChoose a tool source\n'
+    printf 'nav\tgroup\t-\tChange environment\tChoose a group for this session\n'
+    printf 'nav\thost\t-\tChange target\tChoose this machine or a server\n'
+    [[ -z "$host" ]] || printf 'nav\tsudo\t-\tToggle remote sudo\tChange privileges on %s\n' "$host"
     if [[ -n "$tools" ]]; then
         while IFS=$'\t' read -r id summary syntax; do
-            [[ -n "$id" && "$id" != -* ]] && printf '%s\t%s\t%s\t%s\t%s\n' "$tool_kind" "$id" "$id" "${summary:-No description published}" "$syntax"
+            [[ -n "$id" && "$id" != -* ]] && printf '%s\t%s\t/%s\t%s\t%s\t%s\n' "$tool_kind" "$id" "$id" "$id" "${summary:-No description published}" "$syntax"
         done <<< "$tools"
     fi
     while IFS=$'\t' read -r id section summary syntax; do
         [[ "$id" != ui ]] || continue  # Already inside the UI.
-        printf 'cmd\t%s\t%s\t%s · %s\t%s\n' "$id" "$id" "$section" "$summary" "$syntax"
+        case "$id" in
+            configure)
+                if [[ -n "$host" ]]; then summary="Enroll $host using the group's configuration"; fi ;;
+            purge) summary="Remove NAAT, its data and managed credentials on the target" ;;
+            'list local') summary="List downloaded tools on the target" ;;
+            'configure list') summary="Show the target's configuration" ;;
+            'env status') summary="Compare named groups with S3 (default: all groups)" ;;
+            'repo reset') summary="Clear the local registration or override" ;;
+            update-banyan-token) syntax="$id" ;;  # UI uses the CLI's hidden prompt.
+        esac
+        printf 'cmd\t%s\t/%s\t%s\t%s\t%s\n' "$id" "$id" "$id" "$summary" "$syntax"
     done <<< "$commands"
 }
 
@@ -198,16 +226,47 @@ perform() {
     fi
     group_options
     prefix=("${context[@]}")
+    local target="this machine" env_scope="not used" repo_scope="not used"
     case "${words[0]}" in
-        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help)
-            printf 'Target: this machine\n' ;;
+        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help) ;;
         *)
             if [[ -n "$host" ]]; then
                 prefix+=(--host "$host")
-                (( remote_sudo )) && prefix+=(--sudo)
-            fi
-            printf 'Target: %s\n' "${host:-this machine}" ;;
+                target="$host (SSH)"
+                if (( remote_sudo )); then prefix+=(--sudo); target="$host (SSH, sudo)"; fi
+                env_scope="$effective_group (SSH group)"
+            fi ;;
     esac
+    case "$command" in
+        'host test') target="server named in arguments (SSH from this machine)"; env_scope="$effective_group" ;;
+        'host list') env_scope="$effective_group, or all with --all" ;;
+        host\ *|configure|'configure aws'|'configure github'|'configure list') env_scope="$effective_group" ;;
+        'env status') env_scope="named groups, or all groups by default" ;;
+        'env list') env_scope="all local groups" ;;
+        'env show'|'env check') env_scope="named group, or $effective_group by default" ;;
+        'env push'|'env pull') env_scope="named groups, --all, or $effective_group by default" ;;
+        env\ *|enroll) env_scope="group named in arguments" ;;
+        list|execute|download) [[ -n "$host" ]] || env_scope="$effective_group (when group credentials are needed)" ;;
+    esac
+    case "$command" in
+        list) repo_scope="$source_name (override with --source)" ;;
+        'list local') repo_scope="all saved tools on the target" ;;
+        execute|download|run)
+            if [[ "$kind" == cmd ]]; then repo_scope="Banyan for a bare name; REPO:path selects another source"
+            elif [[ "$id" == *:* ]]; then repo_scope="${id%%:*}"
+            else repo_scope=banyan; fi
+            [[ "$command" != run ]] || repo_scope+=" (saved copy)" ;;
+        'repo list') repo_scope="all registrations on this machine" ;;
+        'repo sync') repo_scope="shared definitions in Banyan" ;;
+        repo\ *) repo_scope="${registration:-registration named in arguments}" ;;
+        'configure github') repo_scope="code folders configured by the group" ;;
+        vault\ *) repo_scope="configured Banyan toolbox (vault settings)" ;;
+        'env status'|'env push'|'env pull'|'env remove-remote') repo_scope="group files use the S3 vault" ;;
+        configure|enroll|change-phrase) repo_scope="configured NAAT and Banyan repositories" ;;
+        update-banyan-token) repo_scope="Banyan access token; encrypted file belongs in the NAAT checkout" ;;
+        sync-token) repo_scope="configured NAAT repository (encrypted Banyan token)" ;;
+    esac
+    printf 'Target: %s\nEnvironment: %s\nRepository: %s\n' "$target" "$env_scope" "$repo_scope"
     # The token command accepts a positional token; always use its hidden prompt.
     if [[ "$read_args" == 1 && "$command" != update-banyan-token && ( "$kind" != cmd || "$syntax" != "$id" ) ]]; then
         if [[ "$command" == download ]]; then
@@ -231,21 +290,31 @@ perform() {
     fi
     last_status="Last command: $command · exit $rc"
     printf '\n%s\n' "$last_status"
+    case "$command" in
+        env\ *|enroll|purge|configure)
+            cli_group=$(default_group)
+            if [[ -z "$group" && "$cli_group" != "$effective_group" ]]; then host=""; remote_sudo=0; tools=""; fi ;;
+    esac
     pause_screen
 }
 
 load_rows help --rows || exit 1
 commands="$rows"
 [[ -n "$commands" ]] || fail "the CLI returned an empty command list"
+cli_group=$(default_group)
+# Only fixed fzf actions cross the shell boundary. User input stays in fzf.
+scope_binding='change:transform:case "$FZF_QUERY:$FZF_NTH" in /*:1) ;; /*) echo "change-with-nth(3,5)+change-nth(1)" ;; *:1) echo "change-with-nth(4,5)+change-nth(1..)" ;; esac'
 while :; do
+    effective_group="${group:-$cli_group}"
     menu="$(make_menu)"
-    heading="Environment: ${group:-active}    Target: ${host:-local}    Repository: $source_name"
+    heading="Environment: $effective_group    Target: ${host:-local}    Repository: $source_name"
     (( remote_sudo )) && heading+='    sudo'
-    heading+=$'\nType to search    Enter opens    Esc exits'
-    [[ -n "$tools" ]] || heading+=$'\nChoose Browse tools to load this repository before searching for a script.'
-    [[ -z "$last_status" ]] || heading+=$'\n'"$last_status"
-    pick NAAT "$heading" "$menu" --with-nth=3.. || exit 0
-    IFS=$'\t' read -r kind id label summary syntax <<< "$selection"
+    heading+=$'\n/ names only    Enter details    Esc exit'
+    prompt='Search commands'
+    [[ -z "$tools" ]] || prompt+=' and scripts'
+    pick "$prompt" "$heading" "$menu" --with-nth=4,5 --nth=1.. --tabstop=3 \
+        --with-shell='sh -c' --bind "$scope_binding" || exit 0
+    IFS=$'\t' read -r kind id search_name label summary syntax <<< "$selection"
     if [[ "$kind" == nav ]]; then
         case "$id" in
             tools) load_tools tool ;;

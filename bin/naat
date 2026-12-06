@@ -1166,6 +1166,10 @@ configure_set() {
 
 configure_get() {
     (( $# == 1 )) || usage_error "usage: naat configure get KEY"
+    if [[ "$1" == active_group ]]; then
+        if find_bundle && ! is_central; then local_group_name; else active_env; fi
+        return
+    fi
     [[ "$1" != "phrase" ]] || usage_error "the phrase is not displayed."
     [[ -n "${CFG[$1]+x}" ]] || usage_error "unknown key '$1'."
     printf '%s\n' "${CFG[$1]}"
