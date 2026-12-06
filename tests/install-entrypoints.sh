@@ -29,6 +29,8 @@ cat >"${@: -2:1}" <<'INSTALL'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# == 0 && "$XDG_BIN_HOME" == "$NAAT_PREFIX/bin" && "$XDG_DATA_HOME" == "$NAAT_PREFIX/share" ]]
+if [[ -n "${NAAT_TEST_UNZIP_STATE:-}" ]]; then [[ -f "$NAAT_TEST_UNZIP_STATE" ]]; fi
+[[ "${NAAT_TEST_AWS_FAIL:-0}" == 0 ]] || exit 42
 mkdir -p -- "$XDG_BIN_HOME"
 printf '#!/usr/bin/env bash\nprintf "aws-cli/2.fixture\\n"\n' >"$XDG_BIN_HOME/aws"
 chmod +x "$XDG_BIN_HOME/aws"
@@ -51,11 +53,45 @@ export NAAT_PREFIX="$work/default"
 bash -s <"$project/install-naat-ui.sh"
 "$NAAT_PREFIX/bin/aws" --version | grep -Fx 'aws-cli/2.fixture'
 rm -- "$NAAT_PREFIX/bin/aws"
-# Repair AWS support on a current CLI without replacing it.
+# Repair a current installation after a partial AWS setup. Mask the host's
+# unzip and use a fake root identity and package manager for this case only.
+export NAAT_TEST_UNZIP_STATE="$work/unzip-installed"
+command() {
+    if [[ "$*" == '-v unzip' && -n "${NAAT_TEST_UNZIP_STATE:-}" && ! -f "$NAAT_TEST_UNZIP_STATE" ]]; then return 1; fi
+    builtin command "$@"
+}
+export -f command
+cat >"$work/mock/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == '-u' ]]; then printf '0\n'; else exec /usr/bin/id "$@"; fi
+EOF
+cat >"$work/mock/apt-get" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ! -e "$NAAT_TEST_UNZIP_STATE" ]]
+case "$*" in
+    update) ;;
+    'install -y --no-install-recommends unzip') touch "$NAAT_TEST_UNZIP_STATE" ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$work/mock/"{id,apt-get}
 touch -t 200001010000 "$NAAT_PREFIX/bin/naat"
+cp "$NAAT_PREFIX/lib/naat-ui/installed.sha256" "$work/original-ui-receipt"
+if NAAT_TEST_AWS_FAIL=1 bash -s <"$project/install-naat-ui.sh" >"$work/repair-error" 2>&1; then
+    echo 'Expected the first AWS repair attempt to fail' >&2
+    exit 1
+fi
+grep -Fq 'AWS CLI installation failed' "$work/repair-error"
+[[ -f "$NAAT_TEST_UNZIP_STATE" && ! -e "$NAAT_PREFIX/bin/aws" ]]
+cmp "$work/original-ui-receipt" "$NAAT_PREFIX/lib/naat-ui/installed.sha256"
 bash -s <"$project/install-naat-ui.sh" >/dev/null
 "$NAAT_PREFIX/bin/aws" --version | grep -Fx 'aws-cli/2.fixture'
 [[ "$NAAT_PREFIX/bin/naat" -ot "$NAAT_PREFIX/bin/aws" ]]
+cmp "$work/original-ui-receipt" "$NAAT_PREFIX/lib/naat-ui/installed.sha256"
+unset NAAT_TEST_UNZIP_STATE
+unset -f command
+rm -- "$work/mock/"{id,apt-get}
 # Simulate a preceding release with an older Bash history helper.
 sed -i 's/forget-naat-hst/previous-helper/g' "$work/base/lib/naat/history.bash"
 NAAT_PREFIX="$work/base" bash -s <"$project/install-naat-ui.sh" >/dev/null
