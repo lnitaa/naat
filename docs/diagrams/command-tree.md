@@ -28,6 +28,7 @@ flowchart LR
     naat --> machine["enroll · Set up this server for a group<br/>purge · Remove managed NAAT data and setup"]
     naat --> env["env"]
     naat --> host["host"]
+    naat --> ssh["ssh NAME · Open a shell on a registered host"]
 
     configure --> setup["configure · Enter the machine’s phrase<br/>configure aws · Install group AWS credentials<br/>configure github · Set up Git and code folders"]
     configure --> settings["configure list · Review configuration<br/>configure get · Read a non-secret setting<br/>configure set · Change a non-secret setting"]

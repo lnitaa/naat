@@ -89,7 +89,12 @@ override leaves the prompt selection intact. Use `off` in place of `on` to hide 
 
 ## Servers
 
-Everything is done from central, over SSH; naat installs itself on the server.
+For an interactive shell, run `naat ssh web1` on Central. Type `exit` or press
+Ctrl+D to return. NAAT opens SSH directly with the saved login, address, port
+and key from the active group. Use `naat --env GROUP ssh web1` for one session.
+Only a registered host and working SSH access are required.
+
+For remote NAAT commands, Central installs the CLI on the server over SSH.
 The [remote execution sequence](docs/diagrams/remote-execution.md) shows what central sends, where the script runs and where the result is recorded.
 
     naat --host web1 configure            # enroll: AWS keys, git login, code folders of the group

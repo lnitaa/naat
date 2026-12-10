@@ -208,6 +208,12 @@ perform() {
         read -r -a words <<< "$id"
         case "$id" in
             list) words+=(--source "$source_name") ;;
+            ssh)
+                group_options
+                load_rows "${context[@]}" host list --rows || { pause_screen; return; }
+                pick 'Server' 'Open an SSH shell    Esc returns' "$rows" || return
+                words+=("${selection%%$'\t'*}")
+                read_args=0 ;;
             "repo reset")
                 IFS= read -r -p 'Repository name (including hidden registrations): ' registration || return
                 [[ -n "$registration" ]] || return
@@ -229,7 +235,7 @@ perform() {
     prefix=("${context[@]}")
     local target="this machine" env_scope="not used" repo_scope="not used"
     case "${words[0]}" in
-        repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help|docs|hst) ;;
+        ssh|repo|env|host|vault|enroll|change-phrase|sync-token|update-banyan-token|help|docs|hst) ;;
         *)
             if [[ -n "$host" ]]; then
                 prefix+=(--host "$host")
@@ -239,6 +245,7 @@ perform() {
             fi ;;
     esac
     case "$command" in
+        ssh) target="${words[1]} (SSH login)"; env_scope="$effective_group" ;;
         'host test') target="server named in arguments (SSH from this machine)"; env_scope="$effective_group" ;;
         'host list') env_scope="$effective_group, or all with --all" ;;
         host\ *|configure|'configure aws'|'configure github'|'configure list') env_scope="$effective_group" ;;

@@ -20,6 +20,7 @@
 #
 # Any of the commands above also runs on a remote Linux machine over SSH:
 #   naat host add web1 ubuntu@10.0.0.5 --key ~/.ssh/web1.pem
+#   naat ssh web1                         (open a shell, then exit to return)
 #   naat --host web1 configure            (enrolls the server in the active group)
 #   naat --host web1 execute s3_restore
 # naat installs itself on the server when missing; the master phrase never
@@ -254,7 +255,7 @@ prepare_history() {
     [[ "$server" != *[[:cntrl:]]* ]] || return 0
     local -a words=(naat) action_words
     if valid_name "$group"; then words+=(--env "$group"); fi
-    if [[ "$server" != '(local)' && "$HISTORY_ACTION" != 'host test' ]]; then
+    if [[ "$server" != '(local)' && "$HISTORY_ACTION" != 'host test' && "$HISTORY_ACTION" != ssh ]]; then
         words+=(--host "$server")
         [[ -z "$R_KEY" ]] || words+=(--key "$R_KEY")
         [[ -z "$R_PORT" ]] || words+=(--port "$R_PORT")
@@ -262,7 +263,7 @@ prepare_history() {
     fi
     read -r -a action_words <<< "$HISTORY_ACTION"
     words+=("${action_words[@]}")
-    if [[ "$HISTORY_ACTION" == 'host test' ]]; then
+    if [[ "$HISTORY_ACTION" == 'host test' || "$HISTORY_ACTION" == ssh ]]; then
         words+=("$server")
     elif (( $# )); then
         shift # verb
@@ -2096,7 +2097,7 @@ cmd_host() {
 SSH=()
 CM_DIR=""
 RM_ARCH=""; RM_VERSION=""; RM_SESSION=""; RM_SUDO=""; RM_LABEL=""; RM_SUM=""
-remote_connect() {
+prepare_ssh() {
     need_cmd "${NAAT_SSH:-ssh}"
     local other
     resolve_env
@@ -2119,6 +2120,25 @@ remote_connect() {
     RM_LABEL="$H_NAME"
     [[ "$H_NAME" == "$H_TARGET" ]] || RM_LABEL="$H_NAME ($H_TARGET)"
 
+    SSH=("${NAAT_SSH:-ssh}" -o StrictHostKeyChecking=accept-new
+         -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+    [[ -z "$H_PORT" ]] || SSH+=(-p "$H_PORT")
+    [[ -z "$H_KEY"  ]] || SSH+=(-i "$H_KEY" -o IdentitiesOnly=yes)
+    [[ -t 0 ]] || SSH+=(-o BatchMode=yes)
+    return 0
+}
+
+cmd_ssh() {
+    (( $# == 1 )) && valid_name "$1" || usage_error "usage: naat ssh NAME (see: naat host list)"
+    R_HOST="$1"
+    prepare_ssh
+    prepare_history "$H_NAME" "$GROUP"
+    info "[$GROUP] SSH to $RM_LABEL. Type exit to return to Central."
+    "${SSH[@]}" -- "$H_TARGET"
+}
+
+remote_connect() {
+    prepare_ssh
     # What travels: the banyan token for this command (never the master
     # phrase), the group bundle, and - only for configure commands - the
     # group's credential files.
@@ -2135,14 +2155,7 @@ remote_connect() {
     # One SSH connection shared by the few steps of a command. The socket lives
     # in a short private /tmp folder (unix socket paths have a length limit).
     CM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/naat-XXXXXX")" || die "could not create a temporary folder."
-    SSH=("${NAAT_SSH:-ssh}"
-         -o ControlMaster=auto -o "ControlPath=$CM_DIR/s" -o ControlPersist=60
-         -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6
-         -o LogLevel=ERROR)
-    [[ -z "$H_PORT" ]] || SSH+=(-p "$H_PORT")
-    [[ -z "$H_KEY"  ]] || SSH+=(-i "$H_KEY" -o IdentitiesOnly=yes)
-    # nobody at the keyboard (UI, cron): never hang on a password question
-    [[ -t 0 ]] || SSH+=(-o BatchMode=yes)
+    SSH+=(-o ControlMaster=auto -o "ControlPath=$CM_DIR/s" -o ControlPersist=60 -o LogLevel=ERROR)
 
     local self_hint="naat${OPT_ENV:+ --env $OPT_ENV} --host $H_NAME" out k rc=0 probe
     # shellcheck disable=SC2016  # this script is expanded by the remote shell
@@ -2273,7 +2286,7 @@ remote_dispatch() {
     case "$cmd" in
         "") usage; exit 0 ;;
         hst) usage_error "NAAT history is on this machine. Use: naat hst --SERVER" ;;
-        host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
+        ssh|host|hosts|env|vault|enroll|change-phrase|update-banyan-token|update-token)
             usage_error "'naat $cmd' works on this machine (central); do not combine it with --host." ;;
         configure)
             case "${2:-}" in ""|aws|github|git) R_PAYLOAD=1 ;; esac ;;
@@ -3716,6 +3729,7 @@ host list	Servers	List the group's registered servers	host list [--all]
 host add	Servers	Register or update an SSH target	host add NAME USER@ADDRESS [--key FILE] [--port N]
 host remove	Servers	Remove a server from inventory	host remove NAME
 host test	Servers	Check SSH access to a registered server	host test NAME
+ssh	Servers	Open an interactive SSH session and type exit to return	ssh NAME
 vault set-key	Vault	Enter and encrypt the vault key on central	vault set-key [--bucket NAME] [--region REGION] [--repo DIR]
 vault configure	Vault	Fetch and test the S3 vault settings	vault configure
 update-banyan-token	Vault	Prompt for and encrypt a replacement Banyan token	update-banyan-token [--token TOKEN] [--repo DIR]
@@ -3776,6 +3790,7 @@ Groups (central) - each group has its servers, SSH keys, AWS keys, git login
 Servers of the active group (central)
   host add NAME USER@ADDRESS [--key FILE] [--port N]
   host list [--all] | host remove NAME | host test NAME
+  ssh NAME                      Open a shell using the saved host login. Type exit to return.
   --host NAME                   Run the command on that server over SSH, e.g.
                                   naat --host web1 configure      (first time: enrolls it)
                                   naat --host web1 execute s3_restore
@@ -3857,7 +3872,7 @@ main() {
             die "this machine is a server of group '$(local_group_name)'; --host is used from central."
         fi
         case "$cmd" in
-            host|hosts|env|envs|group|vault|change-phrase|update-banyan-token|update-token|sync-token)
+            ssh|host|hosts|env|envs|group|vault|change-phrase|update-banyan-token|update-token|sync-token)
                 die "this machine is a server of group '$(local_group_name)'; 'naat $cmd' is used on central." ;;
         esac
     fi
@@ -3869,13 +3884,13 @@ main() {
     fi
 
     if [[ -n "$HISTORY_ACTION" && "$HISTORY_ACTION" != hst && "$REMOTE_SESSION" == 0 ]]; then
-        if [[ "$HISTORY_ACTION" != 'host test' ]]; then prepare_history '(local)' "$OPT_ENV" "$@"; fi
+        if [[ "$HISTORY_ACTION" != 'host test' && "$HISTORY_ACTION" != ssh ]]; then prepare_history '(local)' "$OPT_ENV" "$@"; fi
         trap 'append_history "$?" || warn "could not append NAAT history."; cleanup' EXIT
     fi
     (( $# )) && shift
     if (( REMOTE_SESSION )); then
         case "$cmd" in
-            host|hosts|env|envs|group|vault|enroll|change-phrase|update-banyan-token|update-token|sync-token)
+            ssh|host|hosts|env|envs|group|vault|enroll|change-phrase|update-banyan-token|update-token|sync-token)
                 die "'$cmd' is only available on central." ;;
         esac
     fi
@@ -3888,6 +3903,7 @@ main() {
         env|envs|group)                    cmd_env "$@" ;;
         vault)                             cmd_vault "$@" ;;
         host|hosts)                        cmd_host "$@" ;;
+        ssh)                               cmd_ssh "$@" ;;
         enroll)                            cmd_enroll "$@" ;;
         purge)                             cmd_purge "$@" ;;
         list|ls)                           cmd_list "$@" ;;
