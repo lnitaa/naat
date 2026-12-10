@@ -76,6 +76,17 @@ Creating a group:
 | `naat vault set-key` / `vault configure` | The key of the S3 bucket, locked with the master phrase |
 | `naat update-banyan-token` / `change-phrase` | Replace the banyan token / the master phrase |
 
+### Show the active group in Bash
+
+On Central, run this line in Bash and add it at the end of `~/.bashrc` for future terminals.
+
+    source /usr/local/lib/naat/prompt.bash on
+
+The prompt shows the group before your usual prompt, for example
+`(acutus-group) devops@central:~$`. It updates after `naat env use NAME` and
+honors `export NAAT_ENV=NAME` for the current terminal. A one-command `--env`
+override leaves the prompt selection intact. Use `off` in place of `on` to hide it.
+
 ## Servers
 
 Everything is done from central, over SSH; naat installs itself on the server.

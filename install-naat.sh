@@ -11,6 +11,7 @@
 # Installs:
 #   /usr/local/bin/naat                       the CLI
 #   /usr/local/share/doc/naat/README.md       offline user guide
+#   /usr/local/lib/naat/prompt.bash           optional Bash group indicator
 #   /usr/local/lib/naat/{glow,less}           viewers if missing from the host
 #   /usr/local/lib/naat/age                   bundled encryption tool
 #   /usr/local/lib/naat/age-plugin-batchpass  (non-interactive passphrase mode)
@@ -52,7 +53,7 @@ main() {
     if [[ "${1:-}" == "--uninstall" ]]; then
         [[ -w "$prefix" || "$(id -u)" == "0" ]] || fail "run with sudo."
         rm -f "$bin_dir/naat" "$lib_dir/age" "$lib_dir/age-plugin-batchpass" "$lib_dir/LICENSE.age" "$lib_dir/VERSION.age"
-        rm -f "$lib_dir/history.bash" "$doc_dir/README.md" "$lib_dir"/{glow,less,LICENSE.glow,LICENSE.less}
+        rm -f "$lib_dir/history.bash" "$lib_dir/prompt.bash" "$doc_dir/README.md" "$lib_dir"/{glow,less,LICENSE.glow,LICENSE.less}
         rmdir "$doc_dir" 2>/dev/null || true
         rm -f "$lib_dir"/linux-*/age "$lib_dir"/linux-*/age-plugin-batchpass
         rmdir "$lib_dir"/linux-* 2>/dev/null || true
@@ -171,6 +172,7 @@ main() {
 
     fetch "bin/naat"                                  "$tmp/naat"
     fetch bin/history.bash "$tmp/history.bash"
+    fetch bin/prompt.bash "$tmp/prompt.bash"
     fetch README.md                                   "$tmp/README.md"
     [[ -s "$tmp/README.md" ]] || fail "empty NAAT user guide"
     if (( with_ui )); then fetch "install-naat-ui.sh" "$tmp/install-naat-ui.sh"; fi
@@ -203,6 +205,7 @@ main() {
     ensure_aws_cli
     install -d -m 755 "$bin_dir" "$lib_dir" "$doc_dir"
     install -m 644 "$tmp/history.bash" "$lib_dir/history.bash"
+    install -m 644 "$tmp/prompt.bash" "$lib_dir/prompt.bash"
     if ! cmp -s "$tmp/README.md" "$doc_dir/README.md"; then install -m 644 "$tmp/README.md" "$doc_dir/README.md"; fi
     install -m 755 "$tmp/age" "$tmp/age-plugin-batchpass" "$lib_dir/"
     install -m 644 "$tmp/LICENSE.age" "$tmp/VERSION.age" "$lib_dir/"
@@ -228,6 +231,7 @@ main() {
     say "  naat configure                   # enter the MASTER phrase"
     say "  naat env pull --all              # get your groups from the S3 vault"
     say "  naat env use GROUP               # choose the group to work with"
+    say "  source $lib_dir/prompt.bash on   # optional Bash group indicator"
     say "  naat --host SERVER configure     # set a server of that group up"
     say ""
     say "On a server that central already enrolled:"

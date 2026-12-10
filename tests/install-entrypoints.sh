@@ -43,6 +43,7 @@ export PATH="$work/mock:$PATH"
 
 # Reading from stdin exercises the same argument and download path as curl | bash.
 bash -s <"$project/install-naat.sh" >/dev/null
+cmp "$project/bin/prompt.bash" "$NAAT_PREFIX/lib/naat/prompt.bash"
 [[ ! -e "$NAAT_PREFIX/bin/naat-ui" ]]
 "$NAAT_PREFIX/bin/aws" --version | grep -Fx 'aws-cli/2.fixture'
 "$NAAT_PREFIX/bin/naat" docs | cmp "$project/README.md" -

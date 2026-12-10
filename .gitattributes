@@ -2,6 +2,7 @@
 *.sh        text eol=lf
 bin/naat    text eol=lf
 bin/history.bash text eol=lf
+bin/prompt.bash text eol=lf
 bin/naat-ui text eol=lf
 *.age       text eol=lf
 *.md        text
